@@ -45,7 +45,7 @@ Right-click the toolbar icon to switch between the two opening modes. Your choic
 
 | Mode | Behavior | Best for |
 | --- | --- | --- |
-| **Open in Side Panel** (default) | Opens the browser's native side panel and restores your last open chat thread on reopen. | Keeping chats docked beside tabs. |
+| **Open in Side Panel** (default) | Opens your last chat in the current tab only. New tabs start with Messenger closed, including links opened from other apps. | Keeping chats beside a specific page. |
 | **Open in Persistent Popout** | Opens a 420px window docked to the right edge. Toggling minimizes and restores it with zero page reload. | Instant show/hide and live unread counts in the background. |
 
 - **Unread badge.** The icon shows a red Messenger-only count (`1` to `99`, `99+` above 99, hidden at `0`) while the side panel, persistent popout (including minimized), or any `facebook.com` tab is open. Regular Facebook bell notifications are ignored, and signing out clears the badge right away.
@@ -61,8 +61,8 @@ Right-click the toolbar icon to switch between the two opening modes. Your choic
 
 ## Browser support
 
-- **Chrome and Helium** support both native Side Panel mode and Persistent Popout mode.
-- **Ardia** and other Chromium shells without `chrome.sidePanel` automatically disable the Side Panel option and fall back to the 420px Persistent Popout window.
+- **Chrome, Helium, and Ardia** support both the native side panel and the persistent popout.
+- Browsers without `chrome.sidePanel` use the persistent popout automatically.
 
 ## Under the hood
 

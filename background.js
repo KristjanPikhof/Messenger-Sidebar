@@ -511,16 +511,29 @@ function togglePopoutWindow(anchorWindowId) {
   });
 }
 
-async function handleActionClick(tab) {
-  const openMode = await getOpenMode();
+function handleActionClick(tab) {
+  // Ardia loses the click's user gesture if we await storage before sidePanel.open().
+  return new Promise((resolve) => {
+    chrome.storage.local.get(OPEN_MODE_KEY, (data) => {
+      resolve(openForTab(tab, data?.[OPEN_MODE_KEY]));
+    });
+  });
+}
+
+async function openForTab(tab, openMode) {
   if (openMode === OPEN_MODE_POPOUT || !hasSidePanelApi()) {
     return togglePopoutWindow(tab?.windowId);
   }
 
-  if (typeof chrome.sidePanel?.open === "function" && tab?.windowId !== undefined) {
+  if (typeof chrome.sidePanel?.open === "function" && tab?.id >= 0) {
     try {
-      await chrome.sidePanel.open({ windowId: tab.windowId });
-      return { action: "sidepanel", windowId: tab.windowId };
+      // Queue the tab's path first, then open before the user gesture expires.
+      const tabId = tab.id;
+      await Promise.all([
+        chrome.sidePanel.setOptions({ tabId, path: "sidepanel.html", enabled: true }),
+        chrome.sidePanel.open({ tabId })
+      ]);
+      return { action: "sidepanel", tabId };
     } catch (err) {
       console.warn("sidePanel.open failed; falling back to compact popup window:", err);
     }
@@ -572,8 +585,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   void applyOpenMode(next);
 });
 
-// Fires in Persistent Popout mode (openPanelOnActionClick: false) and as a fallback
-// when a Chromium shell does not open a native side panel on action click.
+// The first click enables the panel for this tab. The browser handles later toggles.
 chrome.action.onClicked.addListener((tab) => {
   void handleActionClick(tab);
 });

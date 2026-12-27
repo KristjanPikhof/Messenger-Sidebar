@@ -93,7 +93,7 @@ function verifyStaticFiles() {
   const manifestPath = path.join(EXT_DIR, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.side_panel?.default_path, "sidepanel.html");
+  assert.equal(manifest.side_panel, undefined, "New tabs must not inherit a global panel");
   assert.ok(
     Array.isArray(manifest.permissions) && manifest.permissions.includes("contextMenus"),
     "manifest.json must declare contextMenus permission"
@@ -117,7 +117,7 @@ function verifyStaticFiles() {
 
   const requiredFiles = [
     manifest.background.service_worker,
-    manifest.side_panel.default_path,
+    "sidepanel.html",
     ...Object.values(manifest.icons),
     ...Object.values(manifest.action.default_icon),
     ...manifest.content_scripts.flatMap((cs) => [...(cs.js || []), ...(cs.css || [])])
@@ -598,6 +598,25 @@ async function runBrowserChecks() {
       true
     );
     assert.equal(initialMode.openMode, "sidepanel");
+
+    // Simulate the toolbar gesture from the extension test tab.
+    const { result } = await page.send("Runtime.evaluate", {
+      expression: 'chrome.runtime.sendMessage({ type: "invokeAction" })',
+      userGesture: true,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    const opened = result.value;
+    assert.equal(opened.action, "sidepanel");
+    const optionsFor = (tabId) => sw.evaluate(`chrome.sidePanel.getOptions({ tabId: ${tabId} })`, true);
+    assert.deepEqual(await optionsFor(opened.tabId), {
+      tabId: opened.tabId, path: "sidepanel.html", enabled: true
+    });
+    const nextTab = await sw.evaluate('chrome.tabs.create({ url: "about:blank" })', true);
+    assert.equal((await optionsFor(nextTab.id)).path, undefined);
+    await sw.evaluate(`chrome.tabs.remove(${nextTab.id})`, true);
+    await sw.evaluate(`chrome.sidePanel.close({ tabId: ${opened.tabId} })`, true);
+    console.log("PASS: Messenger is enabled only on the tab that requested it");
 
     // Switch to Persistent Popout mode
     const switchedPopout = await page.evaluate(
