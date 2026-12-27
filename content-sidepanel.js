@@ -4,6 +4,18 @@
   const MESSAGES_PATH_RE = /^\/messages(\/|$)/i;
   const BANNER_MIN_PX = 48;
   const BANNER_MAX_PX = 64;
+  const UNREAD_DEBOUNCE_MS = 150;
+  const UNREAD_MAX_WAIT_MS = 500;
+  const TITLE_UNREAD_RE = /^\s*[(\uFF08]\s*(\d+)\s*\+?\s*[)\uFF09]/;
+  const SECTION_TAB_PATH_RE = /^\/(?:messages\/)?(?:t|requests(?:\/t)?|marketplace(?:\/t)?)\/?$/;
+  const THREAD_ROW_CONTAINER_SELECTOR =
+    '[role="grid"], [role="row"], [data-testid="mwthreadlist-item"]';
+  const THREAD_ROW_SELECTOR =
+    '[role="navigation"] [data-testid="mwthreadlist-item"], [role="navigation"] [role="grid"] [role="row"]';
+  const CONVERSATION_LINK_SELECTOR = 'a[href*="/messages/"], a[href*="/t/"]';
+  const UNREAD_ARIA_SELECTOR = '[aria-label*="unread" i], [aria-label*="mark as read" i]';
+  const MARK_AS_UNREAD_RE = /mark as unread/i;
+  const MUTED_ARIA_SELECTOR = '[aria-label*="muted" i]';
 
   const extensionOrigin = `chrome-extension://${chrome.runtime.id}`;
   const isInsideOurSidePanel =
@@ -13,6 +25,231 @@
   let compactEnabled = true;
   let lastReportedHref = "";
   let layoutRaf = 0;
+
+  function parseTitleUnreadCount(title) {
+    if (typeof title !== "string") return null;
+    const match = title.match(TITLE_UNREAD_RE);
+    if (!match) return null;
+    const parsed = Number.parseInt(match[1], 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  function hasValidUnreadLabel(el) {
+    const label = el.getAttribute("aria-label") || "";
+    if (!label || MARK_AS_UNREAD_RE.test(label)) return false;
+    return /unread|mark as read/i.test(label);
+  }
+
+  function extractSectionNavUnreadCount() {
+    let sum = 0;
+    for (const link of document.querySelectorAll('[role="navigation"] a[aria-label]')) {
+      if (link.closest('[role="banner"]')) continue;
+      if (link.closest(THREAD_ROW_CONTAINER_SELECTOR)) continue;
+
+      const rawHref = link.getAttribute("href");
+      if (!rawHref) continue;
+
+      let pathname = "";
+      try {
+        const url = new URL(rawHref, window.location.origin);
+        if (url.origin !== window.location.origin) continue;
+        pathname = url.pathname;
+      } catch {
+        continue;
+      }
+
+      if (!SECTION_TAB_PATH_RE.test(pathname)) continue;
+      const label = link.getAttribute("aria-label") || "";
+      const match = label.match(/(\d+)/);
+      if (!match) continue;
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        sum += parsed;
+      }
+    }
+    return sum;
+  }
+
+  function extractThreadRowUnreadCount() {
+    const rawRows = new Set();
+    for (const row of document.querySelectorAll(THREAD_ROW_SELECTOR)) {
+      if (row.closest('[role="banner"]')) continue;
+      rawRows.add(row);
+    }
+
+    const rows = new Set();
+    for (const row of rawRows) {
+      if (row.querySelectorAll('[data-testid="mwthreadlist-item"]').length > 1) {
+        continue;
+      }
+      rows.add(row);
+    }
+
+    let unreadRows = 0;
+    for (const row of rows) {
+      let hasParentRow = false;
+      let parent = row.parentElement;
+      while (parent) {
+        if (rows.has(parent)) {
+          hasParentRow = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (hasParentRow) continue;
+
+      const hasConversationLink =
+        row.matches(CONVERSATION_LINK_SELECTOR) ||
+        Boolean(row.querySelector(CONVERSATION_LINK_SELECTOR));
+      if (!hasConversationLink) continue;
+
+      const isMuted =
+        row.matches(MUTED_ARIA_SELECTOR) || Boolean(row.querySelector(MUTED_ARIA_SELECTOR));
+      if (isMuted) continue;
+
+      let isUnread = row.matches(UNREAD_ARIA_SELECTOR) && hasValidUnreadLabel(row);
+      if (!isUnread) {
+        for (const node of row.querySelectorAll(UNREAD_ARIA_SELECTOR)) {
+          if (hasValidUnreadLabel(node)) {
+            isUnread = true;
+            break;
+          }
+        }
+      }
+      if (isUnread) {
+        unreadRows += 1;
+      }
+    }
+
+    return unreadRows;
+  }
+
+  function hasMessagesNavigation() {
+    for (const nav of document.querySelectorAll('[role="navigation"]')) {
+      if (!nav.closest('[role="banner"]')) return true;
+    }
+    return false;
+  }
+
+  function extractUnreadCount() {
+    const titleCount = parseTitleUnreadCount(document.title);
+    if (titleCount !== null) return titleCount;
+
+    const sectionCount = extractSectionNavUnreadCount();
+    if (sectionCount > 0) return sectionCount;
+
+    const rowCount = extractThreadRowUnreadCount();
+    if (rowCount > 0) return rowCount;
+
+    if (hasMessagesNavigation()) return 0;
+
+    const hasTitle = typeof document.title === "string" && document.title.trim().length > 0;
+    if (document.readyState !== "loading" && hasTitle) return 0;
+
+    return null;
+  }
+
+  function startUnreadObserver() {
+    let unreadTimer = null;
+    let unreadDebounceStart = 0;
+    let lastReportedUnread = null;
+    let headObserved = false;
+    let bodyObserved = false;
+    let bootstrapObserver = null;
+
+    function reportUnreadCount() {
+      if (!chrome.runtime?.id) return;
+      const pathname = window.location.pathname || "/";
+      if (!MESSAGES_PATH_RE.test(pathname) || AUTH_PATH_RE.test(pathname)) return;
+
+      const count = extractUnreadCount();
+      if (count === null || count === lastReportedUnread) return;
+      lastReportedUnread = count;
+
+      try {
+        chrome.runtime.sendMessage({ type: "unreadCount", count }).catch(() => {});
+      } catch {
+        // Ignore invalidated extension context.
+      }
+    }
+
+    function scheduleUnreadCheck() {
+      const now = Date.now();
+      if (!unreadDebounceStart) {
+        unreadDebounceStart = now;
+      }
+      const elapsed = now - unreadDebounceStart;
+      if (unreadTimer) {
+        if (elapsed >= UNREAD_MAX_WAIT_MS) return;
+        clearTimeout(unreadTimer);
+      }
+      const delay = Math.max(0, Math.min(UNREAD_DEBOUNCE_MS, UNREAD_MAX_WAIT_MS - elapsed));
+      unreadTimer = setTimeout(() => {
+        unreadTimer = null;
+        unreadDebounceStart = 0;
+        reportUnreadCount();
+      }, delay);
+    }
+
+    function attachDomObservers() {
+      if (!headObserved && document.head) {
+        headObserved = true;
+        const headObserver = new MutationObserver(scheduleUnreadCheck);
+        headObserver.observe(document.head, {
+          childList: true,
+          subtree: true,
+          characterData: true
+        });
+      }
+
+      if (!bodyObserved && document.body) {
+        bodyObserved = true;
+        const bodyObserver = new MutationObserver(scheduleUnreadCheck);
+        bodyObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["aria-label"]
+        });
+      }
+
+      if (headObserved && bodyObserved && bootstrapObserver) {
+        bootstrapObserver.disconnect();
+        bootstrapObserver = null;
+      }
+    }
+
+    attachDomObservers();
+    if ((!headObserved || !bodyObserved) && document.documentElement) {
+      bootstrapObserver = new MutationObserver(() => {
+        attachDomObservers();
+        scheduleUnreadCheck();
+      });
+      bootstrapObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      attachDomObservers();
+      scheduleUnreadCheck();
+    });
+    window.addEventListener("load", () => {
+      attachDomObservers();
+      scheduleUnreadCheck();
+    });
+    window.addEventListener("popstate", scheduleUnreadCheck);
+    window.addEventListener("focus", scheduleUnreadCheck);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        scheduleUnreadCheck();
+      }
+    });
+
+    scheduleUnreadCheck();
+  }
 
   function isBannerGap(px) {
     return px >= BANNER_MIN_PX && px <= BANNER_MAX_PX;
@@ -202,6 +439,13 @@
       window.addEventListener("load", persistAndReportRoute);
       window.addEventListener("click", () => setTimeout(persistAndReportRoute, 120), true);
     }
+  }
+
+  if (
+    (isInsideOurSidePanel || window.self === window.top) &&
+    MESSAGES_PATH_RE.test(window.location.pathname || "/")
+  ) {
+    startUnreadObserver();
   }
 
   if (isInsideOurSidePanel) {

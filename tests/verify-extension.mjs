@@ -102,6 +102,18 @@ function verifyStaticFiles() {
     default: "Alt+Shift+M",
     mac: "Alt+Shift+M"
   });
+  const allDeclaredPermissions = [
+    ...(manifest.permissions || []),
+    ...(manifest.optional_permissions || [])
+  ];
+  assert.ok(
+    !allDeclaredPermissions.includes("alarms"),
+    "manifest.json must NOT declare alarms permission (NO-GO per unread-background-spike)"
+  );
+  assert.ok(
+    !allDeclaredPermissions.includes("offscreen"),
+    "manifest.json must NOT declare offscreen permission (NO-GO per unread-background-spike)"
+  );
 
   const requiredFiles = [
     manifest.background.service_worker,
@@ -115,7 +127,9 @@ function verifyStaticFiles() {
     const abs = path.join(EXT_DIR, rel);
     assert.ok(fs.existsSync(abs), `Missing file referenced in manifest: ${rel}`);
   }
-  console.log("PASS: manifest.json and all referenced assets exist");
+  console.log(
+    "PASS: manifest.json and all referenced assets exist (alarms/offscreen omitted per spike NO-GO)"
+  );
 }
 
 async function runBrowserChecks() {
@@ -656,12 +670,539 @@ async function runBrowserChecks() {
       `chrome.runtime.sendMessage({ type: "setOpenMode", openMode: "sidepanel" })`,
       true
     );
-    assert.deepEqual(swErrors, [], `Unexpected service worker exceptions: ${swErrors.join("; ")}`);
     console.log(
       "PASS: Persistent Popout toggles create -> minimize -> restore/focus with unchanged window/tab ID and zero reload"
     );
 
+    // 10. Verify unread badge lifecycle (side panel, regular /messages/* tab, popout, logout, no alarms/offscreen)
     fbFrame.close();
+
+    const noPollingApis = await sw.evaluate(
+      `typeof chrome.alarms === "undefined" && typeof chrome.offscreen === "undefined"`
+    );
+    assert.equal(
+      noPollingApis,
+      true,
+      "Expected chrome.alarms and chrome.offscreen APIs to remain unavailable (NO-GO per spike)"
+    );
+
+    const getBadgeState = () =>
+      sw.evaluate(
+        `(async () => {
+          const [text, backgroundColor, textColor, session] = await Promise.all([
+            chrome.action.getBadgeText({}),
+            chrome.action.getBadgeBackgroundColor({}),
+            typeof chrome.action.getBadgeTextColor === "function"
+              ? chrome.action.getBadgeTextColor({})
+              : Promise.resolve(null),
+            chrome.storage.session.get("unreadCount")
+          ]);
+          return {
+            text,
+            backgroundColor,
+            textColor,
+            storedCount: session.unreadCount === undefined ? null : session.unreadCount
+          };
+        })()`,
+        true
+      );
+
+    const expectedBadgeBg = [228, 30, 63, 255];
+    const expectedBadgeTextColor = [255, 255, 255, 255];
+
+    const versionInfo = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json());
+    const browserCdp = new CDPClient(versionInfo.webSocketDebuggerUrl);
+    const mockHtmlByPath = new Map([
+      [
+        "/messages/t/badge-sidepanel",
+        '<!doctype html><html><head><link rel="icon" href="data:,"><title>(3) Messenger</title></head><body><div role="navigation"></div></body></html>'
+      ],
+      [
+        "/messages/t/badge-regular",
+        '<!doctype html><html><head><link rel="icon" href="data:,"><title>(3) Messenger</title></head><body><div role="navigation"></div></body></html>'
+      ],
+      [
+        "/messages/t/badge-empty",
+        '<!doctype html><html><head><link rel="icon" href="data:,"></head><body></body></html>'
+      ],
+      [
+        "/messages/t/badge-popout",
+        '<!doctype html><html><head><link rel="icon" href="data:,"><title>（5）Messenger</title></head><body><div role="navigation"></div></body></html>'
+      ]
+    ]);
+
+    browserCdp.onEvent((msg) => {
+      if (msg.method !== "Fetch.requestPaused") return;
+      const { requestId, request } = msg.params;
+      let html = null;
+      try {
+        const parsed = new URL(request.url);
+        html = mockHtmlByPath.get(parsed.pathname) || null;
+      } catch {
+        html = null;
+      }
+      if (html !== null) {
+        void browserCdp
+          .send("Fetch.fulfillRequest", {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+            body: Buffer.from(html, "utf8").toString("base64")
+          })
+          .catch(() => {});
+      } else {
+        void browserCdp
+          .send("Fetch.fulfillRequest", {
+            requestId,
+            responseCode: 204,
+            responseHeaders: [],
+            body: ""
+          })
+          .catch(() => {});
+      }
+    });
+
+    await browserCdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "https://www.facebook.com/*" }]
+    });
+
+    // Tear down any leftover live facebook.com tabs/iframes from earlier checks so their background
+    // network beacons cannot expire our synthetic session cookies during badge E2E checks.
+    await page.evaluate(`(() => {
+      const frame = document.getElementById("messages-frame");
+      if (frame) frame.src = "about:blank";
+    })()`);
+    await sw.evaluate(
+      `chrome.tabs.query({ url: ["https://*.facebook.com/*", "https://*.messenger.com/*"] })
+        .then((tabs) => Promise.all(tabs.map((t) => chrome.tabs.remove(t.id).catch(() => {}))))`,
+      true
+    );
+    await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return !currentTargets?.some((t) => t.url.includes("facebook.com"));
+      },
+      { label: "leftover live facebook.com targets torn down" }
+    );
+
+    // Point lastMessagesUrl to our mocked side-panel route and reset the iframe before setting cookies
+    // so sidepanel.js's sessionChanged handler loads the controlled route rather than hitting live Facebook.
+    await page.evaluate(
+      `(() => {
+        const frame = document.getElementById("messages-frame");
+        if (frame) frame.removeAttribute("src");
+        return chrome.runtime.sendMessage({
+          type: "frameMessagesReady",
+          pathname: "/messages/t/badge-sidepanel"
+        });
+      })()`,
+      true
+    );
+
+    await sw.evaluate(
+      `Promise.all([
+        chrome.cookies.set({ url: "https://www.facebook.com", name: "c_user", value: "100000000000001", domain: ".facebook.com", path: "/", secure: true, sameSite: "no_restriction" }),
+        chrome.cookies.set({ url: "https://www.facebook.com", name: "xs", value: "synthetic_badge_token", domain: ".facebook.com", path: "/", secure: true, httpOnly: true, sameSite: "no_restriction" })
+      ])`,
+      true
+    );
+
+    await waitFor(
+      async () => {
+        const res = await page.evaluate(`chrome.runtime.sendMessage({ type: "getSession" })`, true);
+        return res?.loggedIn === true;
+      },
+      { label: "synthetic Facebook session active for badge tests" }
+    );
+
+    // 10a. Live extraction inside the side panel iframe (3 -> 120 -> 0) + runtime message checks
+    const spBadgeTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find(
+          (t) => t.type === "iframe" && t.url.includes("/messages/t/badge-sidepanel")
+        );
+      },
+      { timeoutMs: 10000, label: "side panel badge iframe target" }
+    );
+    const spBadgeFrame = new CDPClient(spBadgeTarget.webSocketDebuggerUrl);
+    await waitFor(
+      () => spBadgeFrame.evaluate(`document.documentElement.dataset.fbSidepanel === "1"`),
+      { label: "side panel badge iframe activation" }
+    );
+
+    const spBadge3 = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "3" ? s : null;
+      },
+      { label: 'side panel iframe badge "3"' }
+    );
+    assert.deepEqual(spBadge3.backgroundColor, expectedBadgeBg);
+    if (spBadge3.textColor !== null) {
+      assert.deepEqual(spBadge3.textColor, expectedBadgeTextColor);
+    }
+    assert.equal(spBadge3.storedCount, 3);
+
+    await spBadgeFrame.evaluate(`document.title = "(120) Messenger"`);
+    const spBadge99Plus = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "99+" ? s : null;
+      },
+      { label: 'side panel iframe badge "99+" from 120' }
+    );
+    assert.deepEqual(spBadge99Plus.backgroundColor, expectedBadgeBg);
+    assert.equal(spBadge99Plus.storedCount, 120);
+
+    await spBadgeFrame.evaluate(`document.title = "Messenger"`);
+    const spBadge0 = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === 0 ? s : null;
+      },
+      { label: 'side panel iframe badge "" from 0' }
+    );
+    assert.deepEqual(spBadge0.backgroundColor, expectedBadgeBg);
+
+    // Verify direct runtime messaging & input validation
+    const msgRes3 = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "unreadCount", count: 3 })`,
+      true
+    );
+    assert.equal(msgRes3.ok, true);
+    assert.equal(msgRes3.text, "3");
+    assert.equal((await getBadgeState()).text, "3");
+
+    const msgRes120 = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "unreadCount", count: 120 })`,
+      true
+    );
+    assert.equal(msgRes120.ok, true);
+    assert.equal(msgRes120.text, "99+");
+    assert.equal((await getBadgeState()).text, "99+");
+
+    const msgInvalidNeg = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "unreadCount", count: -5 })`,
+      true
+    );
+    assert.equal(msgInvalidNeg.ok, false);
+    const msgInvalidFloat = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "unreadCount", count: 2.5 })`,
+      true
+    );
+    assert.equal(msgInvalidFloat.ok, false);
+    assert.equal((await getBadgeState()).text, "99+");
+
+    const msgRes0 = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "unreadCount", count: 0 })`,
+      true
+    );
+    assert.equal(msgRes0.ok, true);
+    assert.equal(msgRes0.text, "");
+    assert.equal((await getBadgeState()).text, "");
+
+    spBadgeFrame.close();
+    console.log(
+      'PASS: Side panel iframe and runtime messaging update badge ("3", "99+", "") with #e41e3f styling'
+    );
+
+    // 10b. Live extraction from a regular facebook.com/messages/* tab (with NO sidepanel/compact attributes),
+    // including DOM fallbacks (section nav + thread rows), banner/muted/filter-pill exclusions, and hydration guard.
+    const regularMsgCreated = await sw.evaluate(
+      `chrome.tabs.create({ url: "https://www.facebook.com/messages/t/badge-regular" })`,
+      true
+    );
+    const regularMsgTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find(
+          (t) => t.type === "page" && t.url.includes("/messages/t/badge-regular")
+        );
+      },
+      { timeoutMs: 10000, label: "regular /messages/* tab target" }
+    );
+    const regularMsgClient = new CDPClient(regularMsgTarget.webSocketDebuggerUrl);
+
+    const regBadge3 = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "3" ? s : null;
+      },
+      { label: 'regular /messages/* tab badge "3"' }
+    );
+    assert.deepEqual(regBadge3.backgroundColor, expectedBadgeBg);
+    assert.equal(regBadge3.storedCount, 3);
+
+    const regTabAttrs = await regularMsgClient.evaluate(`({
+      fbSidepanel: document.documentElement.dataset.fbSidepanel || null,
+      fbCompact: document.documentElement.dataset.fbCompact || null
+    })`);
+    assert.equal(
+      regTabAttrs.fbSidepanel,
+      null,
+      "Regular facebook.com/messages/* tab must NOT receive data-fb-sidepanel"
+    );
+    assert.equal(
+      regTabAttrs.fbCompact,
+      null,
+      "Regular facebook.com/messages/* tab must NOT receive data-fb-compact"
+    );
+
+    // Title cap (>99 -> "99+") from regular /messages/* tab
+    await regularMsgClient.evaluate(`document.title = "(120) Facebook"`);
+    const regBadge99Plus = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "99+" ? s : null;
+      },
+      { label: 'regular /messages/* tab badge "99+" from 120' }
+    );
+    assert.deepEqual(regBadge99Plus.backgroundColor, expectedBadgeBg);
+    assert.equal(regBadge99Plus.storedCount, 120);
+
+    // Fallback 1: section nav links inside [role="navigation"] while ignoring [role="banner"]
+    await regularMsgClient.evaluate(`(() => {
+      document.title = "Alice sent you a message";
+      document.body.innerHTML = \`
+        <div role="banner">
+          <div role="navigation">
+            <a href="/messages/t/" aria-label="Chats, 77 unread">Banner Chats</a>
+          </div>
+          <div aria-label="Notifications, 88 unread">Bell</div>
+        </div>
+        <div role="navigation">
+          <a href="/messages/t/" aria-label="Chats, 4 unread">Chats</a>
+          <a href="/messages/requests/" aria-label="Message requests, 2 unread">Requests</a>
+          <a href="/messages/t/99999" aria-label="Agent 47">Contact With Number</a>
+        </div>
+      \`;
+    })()`);
+    const regSectionBadge = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "6" ? s : null;
+      },
+      { label: 'regular tab section-nav fallback badge "6"' }
+    );
+    assert.equal(regSectionBadge.storedCount, 6);
+
+    // Fallback 2: visible unread thread rows (dedup nested row/mwthreadlist-item, ignore muted, filter pill, Mark as unread)
+    await regularMsgClient.evaluate(`(() => {
+      document.body.innerHTML = \`
+        <div role="navigation">
+          <a href="/messages/t/" aria-label="Chats">Chats</a>
+          <div role="grid">
+            <div role="row">
+              <div data-testid="mwthreadlist-item">
+                <a href="/messages/t/101">Alice</a>
+                <span aria-label="Mark as read"></span>
+              </div>
+            </div>
+            <div role="row">
+              <a href="/messages/e2ee/t/102">Bob</a>
+              <span aria-label="1 unread message"></span>
+            </div>
+            <div role="row">
+              <a href="/messages/t/103">Muted Group</a>
+              <span aria-label="Unread message"></span>
+              <span aria-label="Muted"></span>
+            </div>
+            <div role="row">
+              <a href="/messages/t/104">Read Thread</a>
+              <span aria-label="Mark as unread"></span>
+            </div>
+            <div role="row">
+              <button aria-label="Unread">Unread</button>
+            </div>
+          </div>
+        </div>
+      \`;
+    })()`);
+    const regRowBadge = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "2" ? s : null;
+      },
+      { label: 'regular tab thread-row fallback badge "2"' }
+    );
+    assert.equal(regRowBadge.storedCount, 2);
+
+    // Clearing unread rows returns badge to ""
+    await regularMsgClient.evaluate(`(() => {
+      document.title = "Messenger";
+      for (const el of document.querySelectorAll('[aria-label="Mark as read"], [aria-label="1 unread message"]')) {
+        el.remove();
+      }
+    })()`);
+    await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === 0 ? s : null;
+      },
+      { label: 'regular tab cleared badge ""' }
+    );
+
+    regularMsgClient.close();
+    await sw.evaluate(`chrome.tabs.remove(${regularMsgCreated.id})`, true);
+
+    // Hydration guard: an empty unhydrated /messages/* document must not flash 0 over an active badge
+    await page.evaluate(`chrome.runtime.sendMessage({ type: "unreadCount", count: 3 })`, true);
+    assert.equal((await getBadgeState()).text, "3");
+
+    const emptyMsgCreated = await sw.evaluate(
+      `chrome.tabs.create({ url: "https://www.facebook.com/messages/t/badge-empty" })`,
+      true
+    );
+    const emptyMsgTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find(
+          (t) => t.type === "page" && t.url.includes("/messages/t/badge-empty")
+        );
+      },
+      { timeoutMs: 10000, label: "empty /messages/* tab target for hydration guard" }
+    );
+    const emptyMsgClient = new CDPClient(emptyMsgTarget.webSocketDebuggerUrl);
+    await new Promise((r) => setTimeout(r, 400));
+    const badgeWhileEmpty = await getBadgeState();
+    assert.equal(
+      badgeWhileEmpty.text,
+      "3",
+      "Unhydrated empty /messages/* document must NOT flash badge to 0"
+    );
+    assert.equal(
+      await emptyMsgClient.evaluate(`document.documentElement.dataset.fbSidepanel || null`),
+      null
+    );
+
+    await emptyMsgClient.evaluate(`document.title = "Messenger"`);
+    await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === 0 ? s : null;
+      },
+      { label: 'hydration guard emits 0 once title hydrates to "Messenger"' }
+    );
+    emptyMsgClient.close();
+    await sw.evaluate(`chrome.tabs.remove(${emptyMsgCreated.id})`, true);
+    console.log(
+      "PASS: Regular /messages/* tab reports title & DOM fallbacks cleanly without data-fb-sidepanel, with hydration guard"
+    );
+
+    // 10c. Persistent popout window live extraction (CJK full-width parens, updates while minimized, closed-panel retention)
+    await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "frameMessagesReady", pathname: "/messages/t/badge-popout" })`,
+      true
+    );
+    const badgePopoutId = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "openPopout" }).then((r) => r.windowId)`,
+      true
+    );
+    assert.equal(typeof badgePopoutId, "number");
+
+    const badgePopoutTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find(
+          (t) => t.type === "page" && t.url.includes("/messages/t/badge-popout")
+        );
+      },
+      { timeoutMs: 10000, label: "badge popout window page target" }
+    );
+    const badgePopoutClient = new CDPClient(badgePopoutTarget.webSocketDebuggerUrl);
+    await waitFor(
+      () => badgePopoutClient.evaluate(`document.documentElement.dataset.fbSidepanel === "1"`),
+      { label: "badge popout sidepanel CSS activation" }
+    );
+    const popoutBadge5 = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "5" ? s : null;
+      },
+      { label: 'popout window badge "5" (full-width CJK parentheses)' }
+    );
+    assert.deepEqual(popoutBadge5.backgroundColor, expectedBadgeBg);
+    assert.equal(popoutBadge5.storedCount, 5);
+
+    // Minimize popout and confirm badge still updates live while minimized
+    await sw.evaluate(`chrome.windows.update(${badgePopoutId}, { state: "minimized" })`, true);
+    await waitFor(
+      async () => {
+        const w = await sw.evaluate(`chrome.windows.get(${badgePopoutId})`, true);
+        return w?.state === "minimized";
+      },
+      { label: "badge popout minimized" }
+    );
+    await badgePopoutClient.evaluate(`document.title = "(120) Messenger"`);
+    const popoutBadge99Plus = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "99+" ? s : null;
+      },
+      { label: 'minimized popout window badge "99+" from 120' }
+    );
+    assert.deepEqual(popoutBadge99Plus.backgroundColor, expectedBadgeBg);
+    assert.equal(popoutBadge99Plus.storedCount, 120);
+
+    await badgePopoutClient.evaluate(`document.title = "(12) Messenger"`);
+    const popoutBadge12 = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "12" ? s : null;
+      },
+      { label: 'minimized popout window badge "12"' }
+    );
+    assert.equal(popoutBadge12.storedCount, 12);
+
+    // Close popout and confirm last known badge count is retained (does not falsely reset to 0)
+    badgePopoutClient.close();
+    await sw.evaluate(`chrome.windows.remove(${badgePopoutId})`, true);
+    await new Promise((r) => setTimeout(r, 300));
+    const retainedBadge = await getBadgeState();
+    assert.equal(retainedBadge.text, "12");
+    assert.equal(retainedBadge.storedCount, 12);
+    console.log(
+      'PASS: Persistent popout updates badge live ("5" -> "12" while minimized) and retains count on close'
+    );
+
+    // 10d. Logout (removing c_user/xs cookies) clears badge & session unreadCount immediately,
+    // and logged-out unreadCount reports stay suppressed.
+    await sw.evaluate(
+      `Promise.all([
+        chrome.cookies.remove({ url: "https://www.facebook.com", name: "c_user" }),
+        chrome.cookies.remove({ url: "https://www.facebook.com", name: "xs" })
+      ])`,
+      true
+    );
+    const loggedOutBadge = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === null ? s : null;
+      },
+      { label: 'logout clearing badge to "" and removing session unreadCount' }
+    );
+    assert.equal(loggedOutBadge.text, "");
+    assert.equal(loggedOutBadge.storedCount, null);
+
+    const suppressedWhenLoggedOut = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "unreadCount", count: 7 })`,
+      true
+    );
+    assert.equal(suppressedWhenLoggedOut.ok, true);
+    assert.equal(suppressedWhenLoggedOut.loggedIn, false);
+    assert.equal(suppressedWhenLoggedOut.text, "");
+    const afterSuppressed = await getBadgeState();
+    assert.equal(afterSuppressed.text, "");
+    assert.equal(afterSuppressed.storedCount, null);
+    console.log(
+      'PASS: Logout immediately clears badge to "" and session unreadCount; logged-out reports stay suppressed'
+    );
+
+    await browserCdp.send("Fetch.disable");
+    browserCdp.close();
+
+    assert.deepEqual(swErrors, [], `Unexpected service worker exceptions: ${swErrors.join("; ")}`);
     page.close();
     sw.close();
   } finally {
