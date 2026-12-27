@@ -1,68 +1,104 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Side Panel for Facebook Messenger icon">
+<p align="center">
+  <img src="assets/icon.svg" width="80" alt="">
+</p>
 
-# Side Panel for Facebook Messenger
+<h1 align="center">Messenger Sidebar</h1>
 
-A Manifest V3 browser extension that opens Facebook Messenger (`https://www.facebook.com/messages/t/`) in a compact side panel or a persistent popout window so you can reply without switching tabs.
+<p align="center">
+  Facebook Messenger in a browser side panel or persistent popout window.<br>
+  Fast replies from any tab in Chrome, Helium, and Ardia.
+</p>
 
-## Keyboard shortcut and display modes
+<p align="center">
+  <a href="manifest.json"><img alt="Manifest V3" src="https://img.shields.io/badge/Manifest-V3-2563eb"></a>
+  <a href="#browser-support"><img alt="Chrome, Helium, Ardia" src="https://img.shields.io/badge/Browsers-Chrome%20%C2%B7%20Helium%20%C2%B7%20Ardia-4f46e5"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-257044"></a>
+</p>
 
-Press `Alt+Shift+M` (`Option+Shift+M` on macOS) from any tab to toggle Facebook Messenger. The shortcut runs the same action as clicking the toolbar icon (`_execute_action`), and you can rebind it at `chrome://extensions/shortcuts`.
+<p align="center">
+  <a href="#quick-start">Quick start</a> &middot;
+  <a href="#modes-and-badge">Modes &amp; badge</a> &middot;
+  <a href="#shortcuts-and-controls">Shortcuts</a> &middot;
+  <a href="#under-the-hood">Under the hood</a> &middot;
+  <a href="#what-to-read-next">Code map</a>
+</p>
 
-Right-click the toolbar icon to switch between the two click modes (saved in `chrome.storage.local`):
+## Quick start
 
-| Mode | Behavior |
+Zero build step and zero runtime dependencies. Load the repository folder straight into your browser:
+
+1. Open `chrome://extensions` in Chrome, Helium, or Ardia and turn on **Developer mode**.
+2. Click **Load unpacked** and select this folder.
+3. Pin **Messenger Sidebar** to the toolbar and click it, or press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> (<kbd>Option</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> on macOS).
+4. If you are signed out, click **Open Facebook to Sign In** to log in on `facebook.com/messages/t/` in a normal tab. The sidebar switches to your chats as soon as you sign in.
+
+<details>
+<summary><strong>macOS tip &middot; selecting a hidden folder</strong></summary>
+
+If you cloned the repo inside a hidden directory on macOS, press <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>.</kbd> in the file picker to show hidden folders, or press <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd> and paste the full folder path.
+
+</details>
+
+## Modes and badge
+
+Right-click the toolbar icon to switch between the two opening modes. Your choice is saved in `chrome.storage.local`.
+
+| Mode | Behavior | Best for |
+| --- | --- | --- |
+| **Open in Side Panel** (default) | Opens the browser's native side panel and restores your last open chat thread on reopen. | Keeping chats docked beside tabs. |
+| **Open in Persistent Popout** | Opens a 420px window docked to the right edge. Toggling minimizes and restores it with zero page reload. | Instant show/hide and live unread counts in the background. |
+
+- **Unread badge.** The icon shows a red count (`1` to `99`, `99+` above 99, hidden at `0`) while the side panel, persistent popout (including minimized), or any `facebook.com/messages/*` tab is open. Signing out clears it right away.
+- **Regular tabs stay untouched.** On normal `facebook.com/messages/*` tabs, the extension only observes the unread count and leaves page layout and headers alone. General Facebook feed tabs are ignored completely.
+
+## Shortcuts and controls
+
+| Control | Action |
 | --- | --- |
-| "Open in Side Panel" (default) | Opens the browser's native side panel. Closing a native Chromium side panel destroys its view, so reopening reloads the page. The extension restores your last open chat thread automatically and skips service worker startup waits when its rules are already active. |
-| "Open in Persistent Popout" | Opens a 420px window docked along the right edge of your current browser window. Clicking the icon or pressing `Alt+Shift+M` minimizes the window when it is focused, and brings it back into focus with zero page reload. |
-
-If your browser does not support `chrome.sidePanel` (such as Ardia), "Open in Side Panel" is disabled in the menu and the extension falls back to Persistent Popout mode automatically.
-
-## Unread message badge
-
-The toolbar icon displays a red badge (`#e41e3f`) for unread Messages: `1` to `99`, `99+` above 99, and hidden at `0`. Signing out of Facebook clears the badge immediately.
-
-The badge updates live whenever the side panel, the persistent popout window, or a regular `https://www.facebook.com/messages/*` tab is open. On regular `/messages/*` tabs, the extension only reads the unread count and leaves the page layout unchanged. It ignores general `facebook.com` feed tabs outside `/messages/*`.
-
-The extension does not poll Facebook in the background when every Messages view is closed. End-to-end encrypted (E2EE) unread state lives inside `facebook.com`'s browser IndexedDB, which an extension service worker cannot read from a background fetch, and timer-driven background polling with session cookies risks Meta account checkpoints. When you close the side panel with no popout window or `/messages/*` tab open, the badge holds the last known count until you open a Messages view again or sign out. If you want live unread updates while Messages is out of sight, use Persistent Popout mode: minimizing the popout keeps Meta's client running in memory so the badge keeps updating in the background.
-
-## How it works
-
-The extension reuses your existing browser session on `facebook.com`. It never asks for or stores your password. When you open the side panel, it checks whether the `c_user` and `xs` session cookies exist. If you are signed out, it shows a button to open Facebook in a normal tab. Once you sign in there, the side panel detects the session change and loads Messages automatically.
-
-Facebook normally blocks embedding `www.facebook.com/messages/t/` in two ways: it returns HTTP 400 when `Sec-Fetch-Dest: iframe` and `Sec-Fetch-Site: cross-site` are sent, and it sends `X-Frame-Options` and `Content-Security-Policy` headers. To handle this without affecting regular Facebook tabs, `background.js` registers scoped `declarativeNetRequest` session rules that only apply to requests initiated by this extension or inside the side panel (`tabId: -1`).
-
-The extension keeps a desktop User-Agent on `www.facebook.com/messages/t/` rather than spoofing a mobile User-Agent, because a mobile User-Agent redirects to `m.facebook.com` and pushes the native Messenger app screen. Instead, `content-sidepanel.js` and `content-sidepanel.css` hide the top Facebook navigation bar and expand Facebook's `calc(100vh - 56px)` shell to full height inside the side panel and popout window. Regular Facebook tabs keep their normal layout.
-
-Hover the thin grabber handle at the top center of the pane to reveal quick actions (reload, pop out, open in tab, and compact toggle).
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | Toggle Messenger Sidebar from any tab. Rebind at `chrome://extensions/shortcuts`. |
+| Right-click toolbar icon | Switch between **Open in Side Panel** and **Open in Persistent Popout**. |
+| Top-center hover handle | Reveal **Reload**, **Pop out**, **Open in tab**, and **Compact view** toggle inside the side panel. |
 
 ## Browser support
 
-- Chrome and Helium support both native side panel mode and Persistent Popout mode.
-- Custom Chromium browsers without `chrome.sidePanel` (such as Ardia) automatically use the 420px docked Persistent Popout window.
+- **Chrome and Helium** support both native Side Panel mode and Persistent Popout mode.
+- **Ardia** and other Chromium shells without `chrome.sidePanel` automatically disable the Side Panel option and fall back to the 420px Persistent Popout window.
 
-## Install
+## Under the hood
 
-1. Open `chrome://extensions` in Chrome, Helium, or Ardia.
-2. Turn on Developer mode.
-3. Click "Load unpacked" and select this repository folder. On macOS, if the folder is inside a hidden directory, press `Cmd + Shift + .` in the picker to show hidden folders (or press `Cmd + Shift + G` and paste the folder path).
-4. Pin the Side Panel for Facebook Messenger icon to your toolbar and click it, or press `Alt+Shift+M` (`Option+Shift+M` on macOS).
-5. If prompted, sign in on `https://www.facebook.com/messages/t/` in a normal tab. The side panel will switch to your chats automatically.
+<details>
+<summary><strong>Session handling &middot; no passwords read or stored</strong></summary>
 
-## Verification
+The extension never asks for your credentials or reads cookie values. It checks only whether `c_user` and `xs` exist on `facebook.com`, reuses your existing browser session inside the side panel, and listens to `chrome.cookies.onChanged` to switch views automatically when you sign in or out.
 
-Run the syntax check and headless Chromium test suite against an isolated temporary profile:
+</details>
 
-```bash
-npm run check
-npm test
-```
+<details>
+<summary><strong>Framing and mobile layout &middot; scoped DNR + compact CSS</strong></summary>
 
-Set `TEST_BROWSER_BIN` if you want to point the test script at a different Chromium binary.
+Facebook blocks embedding `www.facebook.com/messages/t/` with `X-Frame-Options`, `Content-Security-Policy`, and HTTP 400 responses on `Sec-Fetch-Dest: iframe` / `Sec-Fetch-Site: cross-site`. `background.js` registers scoped `declarativeNetRequest` session rules limited to this extension's initiator and `tabId: -1` so regular browser tabs are never affected.
 
-## Disclaimer
+Instead of spoofing a mobile User-Agent (which redirects to `m.facebook.com` and pushes the native app screen), the extension keeps the desktop web app with full E2EE support and uses `content-sidepanel.js` and `content-sidepanel.css` to hide the top Facebook bar and reclaim its 56px height.
 
-This is an unofficial, independent project and is not affiliated with, endorsed by, or sponsored by Meta Platforms, Inc. "Facebook" and "Messenger" are trademarks of Meta Platforms, Inc.
+</details>
+
+<details>
+<summary><strong>Unread badge &middot; why there is no background polling when closed</strong></summary>
+
+End-to-end encrypted (E2EE) unread state lives inside `facebook.com`'s browser IndexedDB, which an extension service worker cannot read from a background fetch. Timer-driven cookie polling also risks Meta account checkpoints. When all Messages views are closed, the badge holds the last known count until you reopen a view or sign out. Use **Persistent Popout** mode if you want live unread updates while Messenger is tucked away.
+
+</details>
+
+## What to read next
+
+| I want to... | Start here |
+| --- | --- |
+| Check permissions, host access, and shortcut config | [manifest.json](manifest.json) |
+| Follow DNR framing rules, mode toggle, and badge state | [background.js](background.js) |
+| Inspect the side panel shell and hover controls | [sidepanel.html](sidepanel.html) &middot; [sidepanel.js](sidepanel.js) &middot; [sidepanel.css](sidepanel.css) |
+| See compact layout adjustments and live unread detection | [content-sidepanel.js](content-sidepanel.js) &middot; [content-sidepanel.css](content-sidepanel.css) |
+| Run syntax checks and the isolated Chromium test suite | [tests/verify-extension.mjs](tests/verify-extension.mjs) &middot; Run `npm run check && npm test` (set `TEST_BROWSER_BIN` to pick a Chromium binary). |
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE) &copy; Messenger Sidebar contributors. This is an unofficial project, not affiliated with Meta Platforms, Inc.
