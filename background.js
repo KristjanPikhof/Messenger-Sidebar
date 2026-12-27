@@ -3,10 +3,20 @@ const FACEBOOK_ORIGIN = "https://www.facebook.com";
 const FACEBOOK_DOMAINS = ["facebook.com", "messenger.com"];
 const POPOUT_KEY = "popoutWindowId";
 const LAST_URL_KEY = "lastMessagesUrl";
+const OPEN_MODE_KEY = "openMode";
+const OPEN_MODE_SIDEPANEL = "sidepanel";
+const OPEN_MODE_POPOUT = "popout";
+const MENU_MODE_SIDEPANEL = "open-mode-sidepanel";
+const MENU_MODE_POPOUT = "open-mode-popout";
 const POPOUT_WIDTH = 420;
 const POPOUT_MAX_HEIGHT = 860;
 const POPOUT_MIN_HEIGHT = 600;
 const SAFE_MESSAGES_PATH_RE = /^\/messages(?:\/[A-Za-z0-9._/-]*)?$/;
+
+let contextMenuQueue = Promise.resolve();
+let popoutQueue = Promise.resolve();
+let lastAppliedOpenMode = null;
+let openModeVersion = 0;
 
 const STRIP_FRAME_HEADERS = [
   { header: "x-frame-options", operation: "remove" },
@@ -81,15 +91,151 @@ async function ensureDnrRules() {
   });
 }
 
-async function configureSidePanel() {
-  if (!chrome.sidePanel || typeof chrome.sidePanel.setPanelBehavior !== "function") {
+function hasSidePanelApi() {
+  return Boolean(chrome.sidePanel && typeof chrome.sidePanel.setPanelBehavior === "function");
+}
+
+function normalizeOpenMode(mode) {
+  return mode === OPEN_MODE_POPOUT ? OPEN_MODE_POPOUT : OPEN_MODE_SIDEPANEL;
+}
+
+async function getOpenMode() {
+  try {
+    const data = await chrome.storage.local.get({ [OPEN_MODE_KEY]: OPEN_MODE_SIDEPANEL });
+    return normalizeOpenMode(data[OPEN_MODE_KEY]);
+  } catch {
+    return OPEN_MODE_SIDEPANEL;
+  }
+}
+
+async function configureSidePanel(mode) {
+  if (!hasSidePanelApi()) {
     return;
   }
+  const resolvedMode = mode !== undefined ? normalizeOpenMode(mode) : await getOpenMode();
   try {
-    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    await chrome.sidePanel.setPanelBehavior({
+      openPanelOnActionClick: resolvedMode === OPEN_MODE_SIDEPANEL
+    });
   } catch (err) {
     console.warn("sidePanel.setPanelBehavior unavailable; will use action fallback:", err);
   }
+}
+
+function runContextMenuOp(fn) {
+  const next = contextMenuQueue.then(fn, fn);
+  contextMenuQueue = next.catch(() => {});
+  return next;
+}
+
+function contextMenusRemoveAll() {
+  return new Promise((resolve) => {
+    chrome.contextMenus.removeAll(() => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
+  });
+}
+
+function contextMenusCreate(properties) {
+  return new Promise((resolve, reject) => {
+    chrome.contextMenus.create(properties, () => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+function contextMenusUpdate(id, properties) {
+  return new Promise((resolve, reject) => {
+    chrome.contextMenus.update(id, properties, () => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+function getContextMenuStates(mode) {
+  const sidePanelSupported = hasSidePanelApi();
+  const resolved = normalizeOpenMode(mode);
+  return {
+    sidePanelSupported,
+    sidePanelChecked: sidePanelSupported && resolved === OPEN_MODE_SIDEPANEL,
+    popoutChecked: !sidePanelSupported || resolved === OPEN_MODE_POPOUT
+  };
+}
+
+async function rebuildModeContextMenus(mode) {
+  const { sidePanelSupported, sidePanelChecked, popoutChecked } = getContextMenuStates(mode);
+  await contextMenusRemoveAll();
+  await contextMenusCreate({
+    id: MENU_MODE_SIDEPANEL,
+    type: "radio",
+    title: "Open in Side Panel",
+    contexts: ["action"],
+    enabled: sidePanelSupported,
+    checked: sidePanelChecked
+  });
+  await contextMenusCreate({
+    id: MENU_MODE_POPOUT,
+    type: "radio",
+    title: "Open in Persistent Popout",
+    contexts: ["action"],
+    checked: popoutChecked
+  });
+}
+
+function syncModeContextMenus(mode, { recreate = false } = {}) {
+  if (!chrome.contextMenus || typeof chrome.contextMenus.create !== "function") {
+    return Promise.resolve();
+  }
+  return runContextMenuOp(async () => {
+    if (recreate) {
+      await rebuildModeContextMenus(mode);
+      return;
+    }
+    const { sidePanelSupported, sidePanelChecked, popoutChecked } = getContextMenuStates(mode);
+    try {
+      await contextMenusUpdate(MENU_MODE_SIDEPANEL, {
+        enabled: sidePanelSupported,
+        checked: sidePanelChecked
+      });
+      await contextMenusUpdate(MENU_MODE_POPOUT, {
+        checked: popoutChecked
+      });
+    } catch {
+      await rebuildModeContextMenus(mode);
+    }
+  });
+}
+
+async function applyOpenMode(mode, { recreateMenus = false } = {}) {
+  const resolved = normalizeOpenMode(mode);
+  lastAppliedOpenMode = resolved;
+  await Promise.allSettled([
+    configureSidePanel(resolved),
+    syncModeContextMenus(resolved, { recreate: recreateMenus })
+  ]);
+  return resolved;
+}
+
+async function setOpenMode(mode) {
+  const next = normalizeOpenMode(mode);
+  openModeVersion += 1;
+  lastAppliedOpenMode = next;
+  try {
+    await chrome.storage.local.set({ [OPEN_MODE_KEY]: next });
+  } catch (err) {
+    console.warn("Failed to persist openMode:", err);
+  }
+  await applyOpenMode(next);
+  return next;
 }
 
 async function hasFacebookSession() {
@@ -165,32 +311,49 @@ async function setStoredPopoutId(windowId) {
   }
 }
 
-async function openPopoutWindow() {
-  const existingId = await getStoredPopoutId();
-  if (existingId !== null) {
-    try {
-      await chrome.windows.update(existingId, { focused: true });
-      return existingId;
-    } catch {
-      await setStoredPopoutId(null);
-    }
-  }
+function runPopoutOp(fn) {
+  const next = popoutQueue.then(fn, fn);
+  popoutQueue = next.catch(() => {});
+  return next;
+}
 
+async function getExistingPopoutWindow() {
+  const existingId = await getStoredPopoutId();
+  if (existingId === null) return null;
+  try {
+    return await chrome.windows.get(existingId);
+  } catch {
+    await setStoredPopoutId(null);
+    return null;
+  }
+}
+
+async function createPopoutWindow(anchorWindowId) {
   let left;
   let top;
   let height = 780;
 
   try {
-    const current = await chrome.windows.getLastFocused();
+    let anchor = null;
+    if (typeof anchorWindowId === "number") {
+      anchor = await chrome.windows.get(anchorWindowId).catch(() => null);
+    }
+    if (!anchor || anchor.type !== "normal" || anchor.state === "minimized") {
+      anchor = await chrome.windows
+        .getLastFocused({ windowTypes: ["normal"] })
+        .catch(() => chrome.windows.getLastFocused());
+    }
     if (
-      typeof current.left === "number" &&
-      typeof current.width === "number" &&
-      typeof current.top === "number" &&
-      typeof current.height === "number"
+      anchor &&
+      anchor.state !== "minimized" &&
+      typeof anchor.left === "number" &&
+      typeof anchor.width === "number" &&
+      typeof anchor.top === "number" &&
+      typeof anchor.height === "number"
     ) {
-      left = Math.max(0, current.left + current.width - POPOUT_WIDTH - 16);
-      top = Math.max(0, current.top + 24);
-      height = Math.min(POPOUT_MAX_HEIGHT, Math.max(POPOUT_MIN_HEIGHT, current.height - 48));
+      left = Math.max(0, anchor.left + anchor.width - POPOUT_WIDTH - 16);
+      top = Math.max(0, anchor.top + 24);
+      height = Math.min(POPOUT_MAX_HEIGHT, Math.max(POPOUT_MIN_HEIGHT, anchor.height - 48));
     }
   } catch {
     // Use browser default window placement.
@@ -215,27 +378,109 @@ async function openPopoutWindow() {
   return null;
 }
 
-async function initExtension() {
-  await Promise.allSettled([ensureDnrRules(), configureSidePanel()]);
+function openPopoutWindow(anchorWindowId) {
+  return runPopoutOp(async () => {
+    const existingWin = await getExistingPopoutWindow();
+    if (existingWin?.id !== undefined) {
+      try {
+        const updateInfo =
+          existingWin.state === "minimized"
+            ? { state: "normal", focused: true }
+            : { focused: true };
+        await chrome.windows.update(existingWin.id, updateInfo);
+        return existingWin.id;
+      } catch {
+        await setStoredPopoutId(null);
+      }
+    }
+    return createPopoutWindow(anchorWindowId);
+  });
 }
 
-// Initialize on install, browser startup, and service worker boot.
-initExtension();
-chrome.runtime.onInstalled.addListener(initExtension);
-chrome.runtime.onStartup.addListener(initExtension);
+function togglePopoutWindow(anchorWindowId) {
+  return runPopoutOp(async () => {
+    const existingWin = await getExistingPopoutWindow();
+    if (existingWin?.id !== undefined) {
+      try {
+        if (existingWin.focused && existingWin.state !== "minimized") {
+          await chrome.windows.update(existingWin.id, { state: "minimized" });
+          return { action: "minimized", windowId: existingWin.id };
+        }
+        await chrome.windows.update(existingWin.id, { state: "normal", focused: true });
+        return { action: "restored", windowId: existingWin.id };
+      } catch {
+        await setStoredPopoutId(null);
+      }
+    }
+    const windowId = await createPopoutWindow(anchorWindowId);
+    return { action: "created", windowId };
+  });
+}
 
-// Fallback when a browser (such as a custom Chromium shell) does not open
-// the native side panel automatically on action click.
-chrome.action.onClicked.addListener(async (tab) => {
-  if (chrome.sidePanel && typeof chrome.sidePanel.open === "function" && tab?.windowId !== undefined) {
+async function handleActionClick(tab) {
+  const openMode = await getOpenMode();
+  if (openMode === OPEN_MODE_POPOUT || !hasSidePanelApi()) {
+    return togglePopoutWindow(tab?.windowId);
+  }
+
+  if (typeof chrome.sidePanel?.open === "function" && tab?.windowId !== undefined) {
     try {
       await chrome.sidePanel.open({ windowId: tab.windowId });
-      return;
+      return { action: "sidepanel", windowId: tab.windowId };
     } catch (err) {
       console.warn("sidePanel.open failed; falling back to compact popup window:", err);
     }
   }
-  await openPopoutWindow();
+  return togglePopoutWindow(tab?.windowId);
+}
+
+async function handleContextMenuClick(info) {
+  if (info?.menuItemId === MENU_MODE_SIDEPANEL) {
+    return setOpenMode(OPEN_MODE_SIDEPANEL);
+  }
+  if (info?.menuItemId === MENU_MODE_POPOUT) {
+    return setOpenMode(OPEN_MODE_POPOUT);
+  }
+  return null;
+}
+
+async function initExtension({ recreateMenus = false } = {}) {
+  const startVersion = openModeVersion;
+  const openMode = await getOpenMode();
+  const resolved = startVersion === openModeVersion ? openMode : await getOpenMode();
+  await Promise.allSettled([
+    ensureDnrRules(),
+    applyOpenMode(resolved, { recreateMenus })
+  ]);
+}
+
+// Initialize on install, browser startup, and service worker boot.
+void initExtension();
+chrome.runtime.onInstalled.addListener(() => {
+  void initExtension({ recreateMenus: true });
+});
+chrome.runtime.onStartup.addListener(() => {
+  void initExtension();
+});
+
+if (chrome.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info) => {
+    void handleContextMenuClick(info);
+  });
+}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !changes[OPEN_MODE_KEY]) return;
+  openModeVersion += 1;
+  const next = normalizeOpenMode(changes[OPEN_MODE_KEY].newValue);
+  if (next === lastAppliedOpenMode) return;
+  void applyOpenMode(next);
+});
+
+// Fires in Persistent Popout mode (openPanelOnActionClick: false) and as a fallback
+// when a Chromium shell does not open a native side panel on action click.
+chrome.action.onClicked.addListener((tab) => {
+  void handleActionClick(tab);
 });
 
 chrome.windows.onRemoved.addListener(async (windowId) => {
@@ -266,6 +511,13 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
   }, 150);
 });
 
+function isExtensionOriginSender(sender) {
+  return (
+    typeof sender?.url === "string" &&
+    sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`)
+  );
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
 
@@ -294,7 +546,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case "openPopout":
-      openPopoutWindow().then((windowId) => sendResponse({ ok: true, windowId }));
+      openPopoutWindow(sender.tab?.windowId)
+        .then((windowId) => sendResponse({ ok: true, windowId }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+
+    case "getOpenMode":
+      if (!isExtensionOriginSender(sender)) return false;
+      getOpenMode()
+        .then((openMode) => sendResponse({ ok: true, openMode }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+
+    case "setOpenMode":
+      if (!isExtensionOriginSender(sender)) return false;
+      setOpenMode(message.openMode)
+        .then((openMode) => sendResponse({ ok: true, openMode }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+
+    case "invokeAction":
+      if (!isExtensionOriginSender(sender)) return false;
+      handleActionClick(sender.tab)
+        .then((result) => sendResponse({ ok: true, ...result }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
       return true;
 
     case "isPopoutWindow":
