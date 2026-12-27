@@ -1,0 +1,395 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_DIR = path.resolve(__dirname, "..");
+
+const BROWSER_CANDIDATES = [
+  process.env.TEST_BROWSER_BIN,
+  "/Applications/Helium.app/Contents/MacOS/Helium",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium"
+].filter(Boolean);
+
+function findBrowser() {
+  for (const bin of BROWSER_CANDIDATES) {
+    if (fs.existsSync(bin)) return bin;
+  }
+  throw new Error(`No testable Chromium binary found. Checked: ${BROWSER_CANDIDATES.join(", ")}`);
+}
+
+async function waitFor(fn, { timeoutMs = 10000, intervalMs = 150, label = "condition" } = {}) {
+  const start = Date.now();
+  let lastErr = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ""}`);
+}
+
+class CDPClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = [];
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", resolve, { once: true });
+      this.ws.addEventListener("error", reject, { once: true });
+    });
+    this.ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        for (const fn of this.listeners) fn(msg);
+      }
+    });
+  }
+
+  async send(method, params = {}) {
+    await this.ready;
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  onEvent(fn) {
+    this.listeners.push(fn);
+  }
+
+  async evaluate(expression, awaitPromise = false) {
+    const res = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise,
+      returnByValue: true
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+    }
+    return res.result?.value;
+  }
+
+  close() {
+    this.ws.close();
+  }
+}
+
+function verifyStaticFiles() {
+  const manifestPath = path.join(EXT_DIR, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.side_panel?.default_path, "sidepanel.html");
+
+  const requiredFiles = [
+    manifest.background.service_worker,
+    manifest.side_panel.default_path,
+    ...Object.values(manifest.icons),
+    ...Object.values(manifest.action.default_icon),
+    ...manifest.content_scripts.flatMap((cs) => [...(cs.js || []), ...(cs.css || [])])
+  ];
+
+  for (const rel of requiredFiles) {
+    const abs = path.join(EXT_DIR, rel);
+    assert.ok(fs.existsSync(abs), `Missing file referenced in manifest: ${rel}`);
+  }
+  console.log("PASS: manifest.json and all referenced assets exist");
+}
+
+async function runBrowserChecks() {
+  const browserBin = findBrowser();
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "fb-msg-ext-test-"));
+  const port = 19330 + Math.floor(Math.random() * 500);
+
+  const proc = spawn(
+    browserBin,
+    [
+      `--user-data-dir=${profileDir}`,
+      `--load-extension=${EXT_DIR}`,
+      `--disable-extensions-except=${EXT_DIR}`,
+      `--remote-debugging-port=${port}`,
+      "--headless=new",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "about:blank"
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] }
+  );
+
+  const listTargets = async () => {
+    const r = await fetch(`http://127.0.0.1:${port}/json/list`);
+    if (!r.ok) return null;
+    return r.json();
+  };
+
+  try {
+    const swTarget = await waitFor(
+      async () => {
+        const targets = await listTargets();
+        return targets?.find((t) => t.type === "service_worker" && t.url.endsWith("/background.js"));
+      },
+      { label: "extension service worker" }
+    );
+
+    const extId = new URL(swTarget.url).host;
+    console.log(`PASS: Extension service worker loaded (${extId})`);
+
+    const sw = new CDPClient(swTarget.webSocketDebuggerUrl);
+    const rules = await waitFor(
+      async () => {
+        const current = await sw.evaluate("chrome.declarativeNetRequest.getSessionRules()", true);
+        return Array.isArray(current) && current.length === 3 ? current : null;
+      },
+      { label: "DNR session rules" }
+    );
+    assert.deepEqual(
+      rules.map((r) => r.id).sort(),
+      [1, 2, 3]
+    );
+    console.log("PASS: 3 scoped DNR session rules registered");
+
+    const targets = await listTargets();
+    const pageTarget = targets.find((t) => t.type === "page");
+    assert.ok(pageTarget, "Initial page target missing");
+
+    const page = new CDPClient(pageTarget.webSocketDebuggerUrl);
+    const frameDocResponses = [];
+    const sentTestCookies = [];
+    page.onEvent((msg) => {
+      if (
+        msg.method === "Network.responseReceived" &&
+        msg.params.type === "Document" &&
+        msg.params.response.url.includes("facebook.com")
+      ) {
+        frameDocResponses.push({
+          url: msg.params.response.url,
+          status: msg.params.response.status,
+          xfo: msg.params.response.headers["x-frame-options"] || null,
+          hasCsp: Boolean(msg.params.response.headers["content-security-policy"])
+        });
+      }
+      if (msg.method === "Network.requestWillBeSentExtraInfo") {
+        const matched = (msg.params.associatedCookies || []).filter(
+          (c) => c.cookie.name === "c_user" || c.cookie.name === "xs"
+        );
+        if (matched.length > 0) {
+          sentTestCookies.push(
+            matched.map((c) => ({ name: c.cookie.name, blockedReasons: c.blockedReasons }))
+          );
+        }
+      }
+    });
+
+    await page.send("Network.enable");
+    await page.send("Page.enable");
+    await page.send("Page.navigate", { url: `chrome-extension://${extId}/sidepanel.html` });
+
+    // 1. Logged-out initial state
+    const initialState = await waitFor(
+      () =>
+        page.evaluate(`(() => {
+          const lo = document.getElementById("logged-out-view");
+          const fv = document.getElementById("frame-view");
+          const dot = document.getElementById("status-dot");
+          if (!lo || !fv || (lo.hidden && fv.hidden)) return null;
+          return {
+            loggedOutVisible: !lo.hidden,
+            frameVisible: !fv.hidden,
+            online: dot.classList.contains("online")
+          };
+        })()`),
+      { label: "initial logged-out state" }
+    );
+    assert.deepEqual(initialState, { loggedOutVisible: true, frameVisible: false, online: false });
+    console.log("PASS: Logged-out state renders cleanly without loading iframe");
+
+    // 2. Simulate signing in via cookies -> auto-switches to iframe, sends cookies unblocked,
+    // and cleanly returns to sign-in view once Facebook expires the synthetic cookies.
+    await sw.evaluate(
+      `Promise.all([
+        chrome.cookies.set({ url: "https://www.facebook.com", name: "c_user", value: "100000000000001", domain: ".facebook.com", path: "/", secure: true, sameSite: "no_restriction" }),
+        chrome.cookies.set({ url: "https://www.facebook.com", name: "xs", value: "synthetic_test_token", domain: ".facebook.com", path: "/", secure: true, httpOnly: true, sameSite: "no_restriction" })
+      ])`,
+      true
+    );
+
+    await waitFor(() => sentTestCookies.length > 0, {
+      label: "session cookies sent on iframe request"
+    });
+    assert.ok(
+      sentTestCookies.some((batch) =>
+        batch.every((c) => Array.isArray(c.blockedReasons) && c.blockedReasons.length === 0)
+      ),
+      `Session cookies were blocked in iframe: ${JSON.stringify(sentTestCookies)}`
+    );
+    console.log("PASS: Session cookies auto-switch to iframe and transmit unblocked");
+
+    const returnedLoggedOut = await waitFor(
+      () =>
+        page.evaluate(
+          `!document.getElementById("logged-out-view").hidden && document.getElementById("frame-view").hidden`
+        ),
+      { label: "auto-return to sign-in view when Facebook expires invalid cookies" }
+    );
+    assert.equal(returnedLoggedOut, true);
+    console.log("PASS: Expired/cleared session cookies automatically return to sign-in view");
+
+    // 3. Verify iframe framing rules against real https://www.facebook.com/messages/t/
+    frameDocResponses.length = 0;
+    await page.evaluate(`(() => {
+      document.getElementById("logged-out-view").hidden = true;
+      document.getElementById("frame-view").hidden = false;
+      document.getElementById("messages-frame").src = "https://www.facebook.com/messages/t/";
+    })()`);
+
+    const fbIframeTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find(
+          (t) => t.type === "iframe" && t.url.includes("facebook.com")
+        );
+      },
+      { timeoutMs: 12000, label: "Facebook iframe target" }
+    );
+    const fbFrame = new CDPClient(fbIframeTarget.webSocketDebuggerUrl);
+
+    const frameAttrs = await waitFor(
+      () =>
+        fbFrame.evaluate(`(() => {
+          const ds = document.documentElement.dataset;
+          if (ds.fbSidepanel !== "1") return null;
+          return {
+            fbSidepanel: ds.fbSidepanel,
+            fbCompact: ds.fbCompact,
+            ancestor: location.ancestorOrigins?.[0],
+            pathname: location.pathname
+          };
+        })()`),
+      { label: "content-sidepanel.js activation inside iframe" }
+    );
+    assert.equal(frameAttrs.fbSidepanel, "1");
+    assert.equal(frameAttrs.fbCompact, "1");
+    assert.equal(frameAttrs.ancestor, `chrome-extension://${extId}`);
+    assert.ok(
+      frameDocResponses.some((r) => r.status === 200 && r.xfo === null && r.hasCsp === false),
+      `Expected clean HTTP 200 with framing headers stripped, got: ${JSON.stringify(frameDocResponses)}`
+    );
+    assert.ok(
+      !frameDocResponses.some((r) => r.status === 400),
+      `Unexpected HTTP 400 from Facebook: ${JSON.stringify(frameDocResponses)}`
+    );
+    console.log(
+      `PASS: Facebook iframe loaded HTTP 200 with Sec-Fetch rewrite & stripped headers (${frameAttrs.pathname})`
+    );
+
+    // 4. Verify login redirect inside iframe triggers the non-intrusive sign-in banner
+    const bannerVisible = await waitFor(
+      () => page.evaluate(`!document.getElementById("auth-banner").hidden`),
+      { label: "auth notice banner on login redirect" }
+    );
+    assert.equal(bannerVisible, true);
+    console.log("PASS: Login/checkpoint redirect inside iframe triggers sign-in banner");
+
+    // 5. Verify live compact mode toggle propagates into iframe without reload
+    await page.evaluate(`document.getElementById("btn-compact").click()`);
+    const compactOff = await waitFor(
+      () => fbFrame.evaluate(`document.documentElement.dataset.fbCompact === "0"`),
+      { label: "compact mode toggle off" }
+    );
+    assert.equal(compactOff, true);
+    await page.evaluate(`document.getElementById("btn-compact").click()`);
+    const compactOn = await waitFor(
+      () => fbFrame.evaluate(`document.documentElement.dataset.fbCompact === "1"`),
+      { label: "compact mode toggle back on" }
+    );
+    assert.equal(compactOn, true);
+    console.log("PASS: Compact mobile view toggles live inside iframe");
+
+    // 6. Verify a regular Facebook tab is NOT modified by content-sidepanel.js
+    await sw.evaluate(`chrome.tabs.create({ url: "https://www.facebook.com/login.php" })`, true);
+    const regularTabTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find(
+          (t) => t.type === "page" && t.url.includes("facebook.com/login")
+        );
+      },
+      { timeoutMs: 10000, label: "regular Facebook tab" }
+    );
+    const regularTab = new CDPClient(regularTabTarget.webSocketDebuggerUrl);
+    await new Promise((r) => setTimeout(r, 800));
+    const regularTabFlag = await regularTab.evaluate(
+      `document.documentElement.dataset.fbSidepanel || null`
+    );
+    assert.equal(regularTabFlag, null, "Regular Facebook tab should NOT have data-fb-sidepanel");
+    regularTab.close();
+    console.log("PASS: Regular Facebook tabs stay completely untouched");
+
+    // 7. Verify popout window fallback opens a ~420px compact popup with sidepanel CSS active
+    const popoutWinId = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "openPopout" }).then(r => r.windowId)`,
+      true
+    );
+    assert.equal(typeof popoutWinId, "number");
+    const popoutWin = await sw.evaluate(`chrome.windows.get(${popoutWinId})`, true);
+    assert.equal(popoutWin.type, "popup");
+    assert.ok(popoutWin.width <= 460, `Expected mobile-width popup, got ${popoutWin.width}`);
+
+    const popoutTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        const pages = currentTargets?.filter(
+          (t) => t.type === "page" && t.url.includes("facebook.com") && t.id !== regularTabTarget.id
+        );
+        return pages?.[0] || null;
+      },
+      { timeoutMs: 10000, label: "popout window page" }
+    );
+    const popoutClient = new CDPClient(popoutTarget.webSocketDebuggerUrl);
+    const popoutFlag = await waitFor(
+      () => popoutClient.evaluate(`document.documentElement.dataset.fbSidepanel === "1"`),
+      { label: "popout window compact CSS activation" }
+    );
+    assert.equal(popoutFlag, true);
+    popoutClient.close();
+    console.log(
+      `PASS: Compact popout window (${popoutWin.width}x${popoutWin.height}) opens with compact CSS`
+    );
+
+    fbFrame.close();
+    page.close();
+    sw.close();
+  } finally {
+    proc.kill("SIGTERM");
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 1500);
+      proc.once("exit", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // Ignore transient Chromium cleanup locks on exit.
+    }
+  }
+}
+
+verifyStaticFiles();
+await runBrowserChecks();
+console.log("\nALL CHECKS PASSED");
