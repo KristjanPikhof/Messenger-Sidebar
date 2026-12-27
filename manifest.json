@@ -59,6 +59,22 @@
       "css": [
         "content-sidepanel.css"
       ]
+    },
+    {
+      "matches": [
+        "https://www.facebook.com/*"
+      ],
+      "exclude_matches": [
+        "https://www.facebook.com/messages/*",
+        "https://www.facebook.com/login*",
+        "https://www.facebook.com/checkpoint/*",
+        "https://www.facebook.com/two_step_verification/*"
+      ],
+      "all_frames": false,
+      "run_at": "document_idle",
+      "js": [
+        "content-sidepanel.js"
+      ]
     }
   ]
 }

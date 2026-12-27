@@ -728,6 +728,10 @@ async function runBrowserChecks() {
       [
         "/messages/t/badge-popout",
         '<!doctype html><html><head><link rel="icon" href="data:,"><title>（5）Messenger</title></head><body><div role="navigation"></div></body></html>'
+      ],
+      [
+        "/home-feed",
+        '<!doctype html><html><head><link rel="icon" href="data:,"><title>(9) Facebook</title></head><body><div role="banner"><div role="button" aria-label="Notifications, 7 unread"><span>7</span></div><div role="button" aria-label="Messenger, 2 unread"><span>2</span></div></div></body></html>'
       ]
     ]);
 
@@ -949,8 +953,8 @@ async function runBrowserChecks() {
       "Regular facebook.com/messages/* tab must NOT receive data-fb-compact"
     );
 
-    // Title cap (>99 -> "99+") from regular /messages/* tab
-    await regularMsgClient.evaluate(`document.title = "(120) Facebook"`);
+    // Title cap (>99 -> "99+") from regular /messages/* tab (Messenger-labeled title only)
+    await regularMsgClient.evaluate(`document.title = "(120) Messenger"`);
     const regBadge99Plus = await waitFor(
       async () => {
         const s = await getBadgeState();
@@ -960,6 +964,48 @@ async function runBrowserChecks() {
     );
     assert.deepEqual(regBadge99Plus.backgroundColor, expectedBadgeBg);
     assert.equal(regBadge99Plus.storedCount, 120);
+
+    // Regression: "(3) Facebook" title (bell notifications + Messenger) must NOT override
+    // the Messenger-only banner button (1) or prevent clearing to 0 when the chat is read.
+    await regularMsgClient.evaluate(`(() => {
+      document.title = "(3) Facebook";
+      document.body.innerHTML = \`
+        <div role="banner">
+          <div role="button" aria-label="Notifications, 2 unread"><span>2</span></div>
+          <div role="button" aria-label="Messenger, 1 unread"><span>1</span></div>
+        </div>
+        <div role="navigation">
+          <div role="grid">
+            <div role="row">
+              <a href="/messages/t/555">Wife of Mine</a>
+              <span aria-label="Mark as read"></span>
+            </div>
+          </div>
+        </div>
+      \`;
+    })()`);
+    const regBellIsolated = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "1" && s.storedCount === 1 ? s : null;
+      },
+      { label: 'Messenger-only badge "1" ignoring Facebook bell count in "(3) Facebook"' }
+    );
+    assert.equal(regBellIsolated.storedCount, 1);
+
+    await regularMsgClient.evaluate(`(() => {
+      document.title = "(2) Facebook";
+      document.querySelector('[aria-label="Messenger, 1 unread"]').setAttribute("aria-label", "Messenger");
+      document.querySelector('[aria-label="Messenger"] span').remove();
+      document.querySelector('[aria-label="Mark as read"]').remove();
+    })()`);
+    await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === 0 ? s : null;
+      },
+      { label: 'badge clears to "" while "(2) Facebook" bell notifications remain' }
+    );
 
     // Fallback 1: section nav links inside [role="navigation"] while ignoring [role="banner"]
     await regularMsgClient.evaluate(`(() => {
@@ -1087,7 +1133,63 @@ async function runBrowserChecks() {
     emptyMsgClient.close();
     await sw.evaluate(`chrome.tabs.remove(${emptyMsgCreated.id})`, true);
     console.log(
-      "PASS: Regular /messages/* tab reports title & DOM fallbacks cleanly without data-fb-sidepanel, with hydration guard"
+      "PASS: Regular /messages/* tab reports Messenger-only count (ignoring FB bell alerts) without data-fb-sidepanel"
+    );
+
+    // 10b-2. General facebook.com tab outside /messages/* updates Messenger badge live while sidebar is closed
+    const fbFeedCreated = await sw.evaluate(
+      `chrome.tabs.create({ url: "https://www.facebook.com/home-feed" })`,
+      true
+    );
+    const fbFeedTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        return currentTargets?.find((t) => t.type === "page" && t.url.includes("/home-feed"));
+      },
+      { timeoutMs: 10000, label: "general facebook.com feed tab target" }
+    );
+    const fbFeedClient = new CDPClient(fbFeedTarget.webSocketDebuggerUrl);
+    const feedBadge2 = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "2" && s.storedCount === 2 ? s : null;
+      },
+      { label: 'general facebook.com tab Messenger badge "2" (ignoring 7 bell alerts)' }
+    );
+    assert.equal(feedBadge2.storedCount, 2);
+    assert.equal(
+      await fbFeedClient.evaluate(`document.documentElement.dataset.fbSidepanel || null`),
+      null
+    );
+
+    await fbFeedClient.evaluate(`(() => {
+      const btn = document.querySelector('[aria-label*="Messenger"]');
+      btn.setAttribute("aria-label", "Messenger");
+      btn.querySelector("span").textContent = "4";
+    })()`);
+    await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "4" && s.storedCount === 4 ? s : null;
+      },
+      { label: 'general facebook.com tab text-node badge update to "4"' }
+    );
+
+    await fbFeedClient.evaluate(`(() => {
+      document.querySelector('[aria-label="Messenger"] span').remove();
+    })()`);
+    await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === 0 ? s : null;
+      },
+      { label: 'general facebook.com tab clears Messenger badge to ""' }
+    );
+
+    fbFeedClient.close();
+    await sw.evaluate(`chrome.tabs.remove(${fbFeedCreated.id})`, true);
+    console.log(
+      'PASS: Open facebook.com tab updates Messenger badge live ("2" -> "4" -> "") with sidebar closed'
     );
 
     // 10c. Persistent popout window live extraction (CJK full-width parens, updates while minimized, closed-panel retention)

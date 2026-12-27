@@ -48,8 +48,8 @@ Right-click the toolbar icon to switch between the two opening modes. Your choic
 | **Open in Side Panel** (default) | Opens the browser's native side panel and restores your last open chat thread on reopen. | Keeping chats docked beside tabs. |
 | **Open in Persistent Popout** | Opens a 420px window docked to the right edge. Toggling minimizes and restores it with zero page reload. | Instant show/hide and live unread counts in the background. |
 
-- **Unread badge.** The icon shows a red count (`1` to `99`, `99+` above 99, hidden at `0`) while the side panel, persistent popout (including minimized), or any `facebook.com/messages/*` tab is open. Signing out clears it right away.
-- **Regular tabs stay untouched.** On normal `facebook.com/messages/*` tabs, the extension only observes the unread count and leaves page layout and headers alone. General Facebook feed tabs are ignored completely.
+- **Unread badge.** The icon shows a red Messenger-only count (`1` to `99`, `99+` above 99, hidden at `0`) while the side panel, persistent popout (including minimized), or any `facebook.com` tab is open. Regular Facebook bell notifications are ignored, and signing out clears the badge right away.
+- **Regular tabs stay untouched.** On normal `facebook.com` tabs, the extension only reads the Messenger unread indicator passively and never touches page layout, styles, or network headers.
 
 ## Shortcuts and controls
 
@@ -85,7 +85,7 @@ Instead of spoofing a mobile User-Agent (which redirects to `m.facebook.com` and
 <details>
 <summary><strong>Unread badge &middot; why there is no background polling when closed</strong></summary>
 
-End-to-end encrypted (E2EE) unread state lives inside `facebook.com`'s browser IndexedDB, which an extension service worker cannot read from a background fetch. Timer-driven cookie polling also risks Meta account checkpoints. When all Messages views are closed, the badge holds the last known count until you reopen a view or sign out. Use **Persistent Popout** mode if you want live unread updates while Messenger is tucked away.
+End-to-end encrypted (E2EE) unread state lives inside `facebook.com`'s browser IndexedDB, which an extension service worker cannot read from a background fetch. Timer-driven cookie polling also risks Meta account checkpoints. When the side panel is closed and no `facebook.com` tab or popout window is open, the badge holds the last known count until you open one again or sign out. Use **Persistent Popout** mode if you want live unread updates while Messenger is tucked away.
 
 </details>
 

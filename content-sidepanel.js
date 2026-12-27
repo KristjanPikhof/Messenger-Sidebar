@@ -7,6 +7,8 @@
   const UNREAD_DEBOUNCE_MS = 150;
   const UNREAD_MAX_WAIT_MS = 500;
   const TITLE_UNREAD_RE = /^\s*[(\uFF08]\s*(\d+)\s*\+?\s*[)\uFF09]/;
+  const BANNER_MESSENGER_SELECTOR =
+    '[role="button"][aria-label*="Messenger" i], a[aria-label*="Messenger" i]';
   const SECTION_TAB_PATH_RE = /^\/(?:messages\/)?(?:t|requests(?:\/t)?|marketplace(?:\/t)?)\/?$/;
   const THREAD_ROW_CONTAINER_SELECTOR =
     '[role="grid"], [role="row"], [data-testid="mwthreadlist-item"]';
@@ -28,10 +30,53 @@
 
   function parseTitleUnreadCount(title) {
     if (typeof title !== "string") return null;
+    // Only trust title counts explicitly labeled for Messenger, never generic "(3) Facebook"
+    // titles that combine regular Facebook bell notifications with Messenger.
+    if (!/messenger/i.test(title)) return null;
     const match = title.match(TITLE_UNREAD_RE);
     if (!match) return null;
     const parsed = Number.parseInt(match[1], 10);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  function extractBannerMessengerUnreadCount() {
+    const banner = document.querySelector('[role="banner"]');
+    if (!banner) return null;
+
+    let sawMessengerControl = false;
+    for (const el of banner.querySelectorAll(BANNER_MESSENGER_SELECTOR)) {
+      const label = (el.getAttribute("aria-label") || "").trim();
+      if (!label || /search/i.test(label)) continue;
+      sawMessengerControl = true;
+
+      const labelMatch = label.match(/(\d+)/);
+      if (labelMatch) {
+        const parsed = Number.parseInt(labelMatch[1], 10);
+        if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+      }
+
+      // Check numeric badge leaf inside this Messenger button (or its dedicated single-control wrapper)
+      // without ever crossing into neighboring banner buttons like Notifications.
+      const parent = el.parentElement;
+      const scope =
+        parent &&
+        parent !== banner &&
+        parent.querySelectorAll('[role="button"], a').length === 1
+          ? parent
+          : el;
+
+      for (const node of scope.querySelectorAll("span, div")) {
+        if (node.children.length > 0) continue;
+        const text = (node.textContent || "").trim();
+        const badgeMatch = text.match(/^(\d+)\+?$/);
+        if (badgeMatch) {
+          const parsed = Number.parseInt(badgeMatch[1], 10);
+          if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        }
+      }
+    }
+
+    return sawMessengerControl ? 0 : null;
   }
 
   function hasValidUnreadLabel(el) {
@@ -132,16 +177,31 @@
   }
 
   function extractUnreadCount() {
+    const pathname = window.location.pathname || "/";
+    if (AUTH_PATH_RE.test(pathname)) return null;
+
+    const bannerCount = extractBannerMessengerUnreadCount();
+
+    // On general facebook.com tabs outside /messages/*, read only the dedicated
+    // Messenger button in [role="banner"] so bell notifications are never counted.
+    if (!MESSAGES_PATH_RE.test(pathname)) {
+      return bannerCount;
+    }
+
+    // On /messages/*, prioritize Messenger-specific DOM signals over document.title
+    // because facebook.com's title prefix often includes general Facebook bell notifications.
+    const sectionCount = extractSectionNavUnreadCount();
+    const rowCount = extractThreadRowUnreadCount();
+    const navPresent = hasMessagesNavigation();
+
+    if (bannerCount !== null || sectionCount > 0 || rowCount > 0) {
+      return Math.max(bannerCount ?? 0, sectionCount, rowCount);
+    }
+
     const titleCount = parseTitleUnreadCount(document.title);
     if (titleCount !== null) return titleCount;
 
-    const sectionCount = extractSectionNavUnreadCount();
-    if (sectionCount > 0) return sectionCount;
-
-    const rowCount = extractThreadRowUnreadCount();
-    if (rowCount > 0) return rowCount;
-
-    if (hasMessagesNavigation()) return 0;
+    if (navPresent) return 0;
 
     const hasTitle = typeof document.title === "string" && document.title.trim().length > 0;
     if (document.readyState !== "loading" && hasTitle) return 0;
@@ -155,12 +215,14 @@
     let lastReportedUnread = null;
     let headObserved = false;
     let bodyObserved = false;
+    let observedBanner = null;
+    let bannerObserver = null;
     let bootstrapObserver = null;
 
     function reportUnreadCount() {
       if (!chrome.runtime?.id) return;
       const pathname = window.location.pathname || "/";
-      if (!MESSAGES_PATH_RE.test(pathname) || AUTH_PATH_RE.test(pathname)) return;
+      if (AUTH_PATH_RE.test(pathname)) return;
 
       const count = extractUnreadCount();
       if (count === null || count === lastReportedUnread) return;
@@ -191,6 +253,21 @@
       }, delay);
     }
 
+    function attachBannerObserver() {
+      const banner = document.querySelector('[role="banner"]');
+      if (!banner || banner === observedBanner) return;
+      if (bannerObserver) bannerObserver.disconnect();
+      observedBanner = banner;
+      bannerObserver = new MutationObserver(scheduleUnreadCheck);
+      bannerObserver.observe(banner, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["aria-label"]
+      });
+    }
+
     function attachDomObservers() {
       if (!headObserved && document.head) {
         headObserved = true;
@@ -204,7 +281,10 @@
 
       if (!bodyObserved && document.body) {
         bodyObserved = true;
-        const bodyObserver = new MutationObserver(scheduleUnreadCheck);
+        const bodyObserver = new MutationObserver(() => {
+          attachBannerObserver();
+          scheduleUnreadCheck();
+        });
         bodyObserver.observe(document.body, {
           childList: true,
           subtree: true,
@@ -212,6 +292,8 @@
           attributeFilter: ["aria-label"]
         });
       }
+
+      attachBannerObserver();
 
       if (headObserved && bodyObserved && bootstrapObserver) {
         bootstrapObserver.disconnect();
@@ -441,10 +523,8 @@
     }
   }
 
-  if (
-    (isInsideOurSidePanel || window.self === window.top) &&
-    MESSAGES_PATH_RE.test(window.location.pathname || "/")
-  ) {
+  const currentPath = window.location.pathname || "/";
+  if ((isInsideOurSidePanel || window.self === window.top) && !AUTH_PATH_RE.test(currentPath)) {
     startUnreadObserver();
   }
 
