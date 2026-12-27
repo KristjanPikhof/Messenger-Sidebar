@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Side Panel for Facebook Messages",
+  "name": "Side Panel for Facebook Messenger",
   "version": "0.1.0",
-  "description": "Unofficial side panel and persistent popout window for Facebook Messages so you can reply fast without switching tabs.",
+  "description": "Unofficial side panel and persistent popout window for Facebook Messenger (facebook.com/messages) so you can reply fast without switching tabs.",
   "permissions": [
     "sidePanel",
     "declarativeNetRequest",
@@ -21,7 +21,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Side Panel for Facebook Messages",
+    "default_title": "Side Panel for Facebook Messenger",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png"
@@ -33,7 +33,7 @@
         "default": "Alt+Shift+M",
         "mac": "Alt+Shift+M"
       },
-      "description": "Toggle Facebook Messages"
+      "description": "Toggle Facebook Messenger"
     }
   },
   "side_panel": {

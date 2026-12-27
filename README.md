@@ -1,12 +1,12 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Side Panel for Facebook Messages icon">
+<img src="assets/icon.svg" width="64" height="64" alt="Side Panel for Facebook Messenger icon">
 
-# Side Panel for Facebook Messages
+# Side Panel for Facebook Messenger
 
-A Manifest V3 extension that opens Facebook Messages (`https://www.facebook.com/messages/t/`) in a compact side panel or a persistent popout window so you can reply without switching tabs.
+A Manifest V3 browser extension that opens Facebook Messenger (`https://www.facebook.com/messages/t/`) in a compact side panel or a persistent popout window so you can reply without switching tabs.
 
 ## Keyboard shortcut and display modes
 
-Press `Alt+Shift+M` (`Option+Shift+M` on macOS) from any tab to toggle Facebook Messages. The shortcut runs the same action as clicking the toolbar icon (`_execute_action`), and you can rebind it at `chrome://extensions/shortcuts`.
+Press `Alt+Shift+M` (`Option+Shift+M` on macOS) from any tab to toggle Facebook Messenger. The shortcut runs the same action as clicking the toolbar icon (`_execute_action`), and you can rebind it at `chrome://extensions/shortcuts`.
 
 Right-click the toolbar icon to switch between the two click modes (saved in `chrome.storage.local`):
 
@@ -45,7 +45,7 @@ Hover the thin grabber handle at the top center of the pane to reveal quick acti
 1. Open `chrome://extensions` in Chrome, Helium, or Ardia.
 2. Turn on Developer mode.
 3. Click "Load unpacked" and select this repository folder. On macOS, if the folder is inside a hidden directory, press `Cmd + Shift + .` in the picker to show hidden folders (or press `Cmd + Shift + G` and paste the folder path).
-4. Pin the Facebook Messages icon to your toolbar and click it, or press `Alt+Shift+M` (`Option+Shift+M` on macOS).
+4. Pin the Side Panel for Facebook Messenger icon to your toolbar and click it, or press `Alt+Shift+M` (`Option+Shift+M` on macOS).
 5. If prompted, sign in on `https://www.facebook.com/messages/t/` in a normal tab. The side panel will switch to your chats automatically.
 
 ## Verification

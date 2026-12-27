@@ -1,9 +1,9 @@
 {
-  "name": "side-panel-for-facebook-messages",
+  "name": "side-panel-for-facebook-messenger",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Unofficial Manifest V3 extension for using Facebook Messages in a browser side panel or persistent popout window.",
+  "description": "Unofficial Manifest V3 extension for using Facebook Messenger (facebook.com/messages) in a browser side panel or persistent popout window.",
   "license": "MIT",
   "scripts": {
     "check": "node --check background.js sidepanel.js content-sidepanel.js",
