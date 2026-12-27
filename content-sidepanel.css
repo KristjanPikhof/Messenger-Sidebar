@@ -1,0 +1,19 @@
+/* Scoped strictly to our extension's side panel iframe and popout window. */
+html[data-fb-sidepanel="1"] {
+  overflow-x: hidden !important;
+  scrollbar-width: thin;
+}
+
+html[data-fb-sidepanel="1"] body {
+  overflow-x: hidden !important;
+  max-width: 100vw !important;
+}
+
+/* Compact mobile-pane mode: reclaim vertical space from Facebook's global top navbar. */
+html[data-fb-sidepanel="1"][data-fb-compact="1"] {
+  --header-height: 0px !important;
+}
+
+html[data-fb-sidepanel="1"][data-fb-compact="1"] [role="banner"] {
+  display: none !important;
+}

@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Side Panel for Facebook Messages",
+  "version": "0.1.0",
+  "description": "Unofficial side panel and persistent popout window for Facebook Messages so you can reply fast without switching tabs.",
+  "permissions": [
+    "sidePanel",
+    "declarativeNetRequest",
+    "cookies",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.facebook.com/*",
+    "https://*.messenger.com/*"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Side Panel for Facebook Messages",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.facebook.com/messages/*",
+        "https://www.facebook.com/login*",
+        "https://www.facebook.com/checkpoint/*",
+        "https://www.facebook.com/two_step_verification/*"
+      ],
+      "all_frames": true,
+      "run_at": "document_start",
+      "js": [
+        "content-sidepanel.js"
+      ],
+      "css": [
+        "content-sidepanel.css"
+      ]
+    }
+  ]
+}
