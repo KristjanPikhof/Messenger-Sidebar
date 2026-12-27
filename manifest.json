@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Side Panel for Facebook Messenger",
+  "name": "Messenger Sidebar",
   "version": "0.1.0",
-  "description": "Unofficial side panel and persistent popout window for Facebook Messenger (facebook.com/messages) so you can reply fast without switching tabs.",
+  "description": "Facebook Messenger in a compact browser side panel or persistent popout window.",
   "permissions": [
     "sidePanel",
     "declarativeNetRequest",
@@ -21,7 +21,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Side Panel for Facebook Messenger",
+    "default_title": "Messenger Sidebar",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png"
@@ -33,7 +33,7 @@
         "default": "Alt+Shift+M",
         "mac": "Alt+Shift+M"
       },
-      "description": "Toggle Facebook Messenger"
+      "description": "Toggle Messenger Sidebar"
     }
   },
   "side_panel": {
