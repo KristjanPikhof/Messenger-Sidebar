@@ -355,12 +355,14 @@
 
   function clearLayoutMarkers() {
     for (const el of document.querySelectorAll(
-      "[data-fb-sp-fullheight], [data-fb-sp-top0], [data-fb-sp-no-top-gap]"
+      "[data-fb-sp-fullheight], [data-fb-sp-top0], [data-fb-sp-no-top-gap], [data-fb-sp-below-banner]"
     )) {
       delete el.dataset.fbSpFullheight;
       delete el.dataset.fbSpTop0;
       delete el.dataset.fbSpNoTopGap;
+      delete el.dataset.fbSpBelowBanner;
     }
+    document.documentElement.style.removeProperty("--fb-sp-banner-h");
   }
 
   function collectCandidates() {
@@ -406,12 +408,49 @@
 
   function fixViewportHeight() {
     layoutRaf = 0;
-    if (!compactEnabled || !document.body) return;
+    if (!document.body) return;
 
     const vh = window.innerHeight;
     if (vh < 200) return;
 
     const { outerShell, innerLayout } = collectCandidates();
+
+    if (!compactEnabled) {
+      // Desktop-bar mode (compact OFF): find the visible top [role="banner"] (~56px).
+      // Clamp any below-banner Messenger shell that either overflows 56px past the bottom
+      // (pushing the typing box off-screen) or stops 56px short of the bottom (clipping it).
+      let bannerH = 0;
+      for (const banner of document.querySelectorAll('[role="banner"]')) {
+        const bRect = banner.getBoundingClientRect();
+        const h = Math.round(bRect.height);
+        if (bRect.width >= 180 && bRect.top <= 4 && isBannerGap(h)) {
+          bannerH = h;
+          break;
+        }
+      }
+      if (!bannerH) return;
+
+      document.documentElement.style.setProperty("--fb-sp-banner-h", `${bannerH}px`);
+      const allCandidates = new Set([...outerShell, ...innerLayout]);
+
+      for (const el of allCandidates) {
+        if (el.getAttribute("role") === "banner") continue;
+        if (el.dataset.fbSpBelowBanner === "1") continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 180 || rect.height < vh - 140) continue;
+        if (Math.abs(rect.top - bannerH) > 6) continue;
+
+        const clipsShort = isBannerGap(vh - rect.bottom);
+        const overflowsPastBottom =
+          isBannerGap(rect.bottom - vh) && Math.abs(rect.height - vh) <= 8;
+
+        if (clipsShort || overflowsPastBottom) {
+          el.dataset.fbSpBelowBanner = "1";
+        }
+      }
+      return;
+    }
+
     let shiftedTop = false;
 
     for (const el of outerShell) {
@@ -463,18 +502,15 @@
   }
 
   function scheduleLayoutFix() {
-    if (!compactEnabled || layoutRaf) return;
+    if (layoutRaf) return;
     layoutRaf = requestAnimationFrame(fixViewportHeight);
   }
 
   function applyCompactFlag(enabled) {
     compactEnabled = Boolean(enabled);
     document.documentElement.dataset.fbCompact = compactEnabled ? "1" : "0";
-    if (compactEnabled) {
-      scheduleLayoutFix();
-    } else {
-      clearLayoutMarkers();
-    }
+    clearLayoutMarkers();
+    scheduleLayoutFix();
   }
 
   function persistAndReportRoute() {

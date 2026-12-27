@@ -415,6 +415,76 @@ async function runBrowserChecks() {
     assert.equal(layoutFix.innerMarkedTop0, false);
     console.log("PASS: 56px top offset and bottom gap collapse cleanly to full viewport height");
 
+    // 5b-2. Verify desktop-bar mode (compact OFF) keeps the bottom composer visible
+    // for both a 100vh overflowing shell and a calc(100vh - 112px) clipped shell below the 56px banner.
+    await page.evaluate(`document.getElementById("btn-compact").click()`);
+    await waitFor(
+      () => fbFrame.evaluate(`document.documentElement.dataset.fbCompact === "0"`),
+      { label: "compact OFF before desktop-bar layout check" }
+    );
+    const desktopBarFix = await fbFrame.evaluate(`(() => {
+      const banner = document.createElement("div");
+      banner.setAttribute("role", "banner");
+      banner.style.cssText = "position:fixed;left:0;top:0;width:360px;height:56px;";
+
+      const overflowShell = document.createElement("div");
+      overflowShell.setAttribute("role", "main");
+      overflowShell.style.cssText =
+        "position:fixed;left:0;top:56px;width:360px;height:100vh;display:flex;flex-direction:column;";
+      const messages = document.createElement("div");
+      messages.style.cssText = "flex:1;";
+      const composer = document.createElement("div");
+      composer.style.cssText = "height:52px;";
+      overflowShell.append(messages, composer);
+
+      const clippedShell = document.createElement("div");
+      clippedShell.setAttribute("role", "navigation");
+      clippedShell.style.cssText =
+        "position:fixed;left:0;top:56px;width:360px;height:calc(100vh - 112px);";
+
+      document.body.append(banner, overflowShell, clippedShell);
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          const ovRect = overflowShell.getBoundingClientRect();
+          const compRect = composer.getBoundingClientRect();
+          const clipRect = clippedShell.getBoundingClientRect();
+          const result = {
+            vh: window.innerHeight,
+            ovBottom: Math.round(ovRect.bottom),
+            compBottom: Math.round(compRect.bottom),
+            clipBottom: Math.round(clipRect.bottom),
+            ovMarked: overflowShell.dataset.fbSpBelowBanner === "1",
+            clipMarked: clippedShell.dataset.fbSpBelowBanner === "1"
+          };
+          banner.remove();
+          overflowShell.remove();
+          clippedShell.remove();
+          resolve(result);
+        }, 160);
+      });
+    })()`, true);
+    assert.ok(
+      Math.abs(desktopBarFix.ovBottom - desktopBarFix.vh) <= 2,
+      `Expected overflowing desktop-bar shell to fit viewport (${desktopBarFix.vh}), got ${JSON.stringify(desktopBarFix)}`
+    );
+    assert.ok(
+      desktopBarFix.compBottom <= desktopBarFix.vh + 2,
+      `Expected composer to stay inside viewport (${desktopBarFix.vh}), got ${JSON.stringify(desktopBarFix)}`
+    );
+    assert.ok(
+      Math.abs(desktopBarFix.clipBottom - desktopBarFix.vh) <= 2,
+      `Expected clipped desktop-bar shell to reach bottom (${desktopBarFix.vh}), got ${JSON.stringify(desktopBarFix)}`
+    );
+    assert.equal(desktopBarFix.ovMarked, true);
+    assert.equal(desktopBarFix.clipMarked, true);
+
+    await page.evaluate(`document.getElementById("btn-compact").click()`);
+    await waitFor(
+      () => fbFrame.evaluate(`document.documentElement.dataset.fbCompact === "1"`),
+      { label: "compact restored back ON" }
+    );
+    console.log("PASS: Desktop-bar mode (compact OFF) keeps chat shell and typing box fitted below 56px banner");
+
     // 5c. Verify last active thread URL is saved and returned on reopen
     await page.evaluate(
       `chrome.runtime.sendMessage({ type: "frameMessagesReady", pathname: "/messages/t/123456789" })`,

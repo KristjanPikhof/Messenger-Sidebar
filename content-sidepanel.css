@@ -33,3 +33,10 @@ html[data-fb-sidepanel="1"][data-fb-compact="1"] [data-fb-sp-fullheight="1"] {
   max-height: 100vh !important;
   min-height: 100vh !important;
 }
+
+/* Desktop-bar mode (compact OFF): keep the chat shell and composer fitted cleanly below the 56px banner. */
+html[data-fb-sidepanel="1"][data-fb-compact="0"] [data-fb-sp-below-banner="1"] {
+  height: calc(100vh - var(--fb-sp-banner-h, 56px)) !important;
+  max-height: calc(100vh - var(--fb-sp-banner-h, 56px)) !important;
+  min-height: calc(100vh - var(--fb-sp-banner-h, 56px)) !important;
+}
