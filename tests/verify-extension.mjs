@@ -415,8 +415,10 @@ async function runBrowserChecks() {
     assert.equal(layoutFix.innerMarkedTop0, false);
     console.log("PASS: 56px top offset and bottom gap collapse cleanly to full viewport height");
 
-    // 5b-2. Verify desktop-bar mode (compact OFF) keeps the bottom composer visible
-    // for both a 100vh overflowing shell and a calc(100vh - 112px) clipped shell below the 56px banner.
+    // 5b-2. Verify desktop-bar mode (compact OFF) keeps the bottom composer visible for:
+    // - 0px [role="banner"] wrapper around a position:fixed 56px child
+    // - top:0 shell clipped at calc(100vh - 56px) (leaving a 56px dark gap at the bottom)
+    // - top:56px overflowing 100vh shell and top:56px calc(100vh - 112px) clipped shell
     await page.evaluate(`document.getElementById("btn-compact").click()`);
     await waitFor(
       () => fbFrame.evaluate(`document.documentElement.dataset.fbCompact === "0"`),
@@ -425,7 +427,15 @@ async function runBrowserChecks() {
     const desktopBarFix = await fbFrame.evaluate(`(() => {
       const banner = document.createElement("div");
       banner.setAttribute("role", "banner");
-      banner.style.cssText = "position:fixed;left:0;top:0;width:360px;height:56px;";
+      banner.style.cssText = "height:0px;";
+      const fixedBar = document.createElement("div");
+      fixedBar.style.cssText = "position:fixed;left:0;top:0;width:360px;height:56px;";
+      banner.appendChild(fixedBar);
+
+      const top0ShortShell = document.createElement("div");
+      top0ShortShell.setAttribute("role", "main");
+      top0ShortShell.style.cssText =
+        "position:fixed;left:0;top:0;width:360px;height:calc(100vh - 56px);";
 
       const overflowShell = document.createElement("div");
       overflowShell.setAttribute("role", "main");
@@ -442,14 +452,17 @@ async function runBrowserChecks() {
       clippedShell.style.cssText =
         "position:fixed;left:0;top:56px;width:360px;height:calc(100vh - 112px);";
 
-      document.body.append(banner, overflowShell, clippedShell);
+      document.body.append(banner, top0ShortShell, overflowShell, clippedShell);
       return new Promise((resolve) => {
         setTimeout(() => {
+          const t0Rect = top0ShortShell.getBoundingClientRect();
           const ovRect = overflowShell.getBoundingClientRect();
           const compRect = composer.getBoundingClientRect();
           const clipRect = clippedShell.getBoundingClientRect();
           const result = {
             vh: window.innerHeight,
+            t0Bottom: Math.round(t0Rect.bottom),
+            t0MarkedFull: top0ShortShell.dataset.fbSpFullheight === "1",
             ovBottom: Math.round(ovRect.bottom),
             compBottom: Math.round(compRect.bottom),
             clipBottom: Math.round(clipRect.bottom),
@@ -457,12 +470,18 @@ async function runBrowserChecks() {
             clipMarked: clippedShell.dataset.fbSpBelowBanner === "1"
           };
           banner.remove();
+          top0ShortShell.remove();
           overflowShell.remove();
           clippedShell.remove();
           resolve(result);
         }, 160);
       });
     })()`, true);
+    assert.ok(
+      Math.abs(desktopBarFix.t0Bottom - desktopBarFix.vh) <= 2,
+      `Expected top:0 short desktop-bar shell to reach viewport bottom (${desktopBarFix.vh}), got ${JSON.stringify(desktopBarFix)}`
+    );
+    assert.equal(desktopBarFix.t0MarkedFull, true);
     assert.ok(
       Math.abs(desktopBarFix.ovBottom - desktopBarFix.vh) <= 2,
       `Expected overflowing desktop-bar shell to fit viewport (${desktopBarFix.vh}), got ${JSON.stringify(desktopBarFix)}`

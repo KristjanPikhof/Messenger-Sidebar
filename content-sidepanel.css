@@ -28,7 +28,7 @@ html[data-fb-sidepanel="1"][data-fb-compact="1"] [data-fb-sp-no-top-gap="1"] {
   margin-top: 0px !important;
 }
 
-html[data-fb-sidepanel="1"][data-fb-compact="1"] [data-fb-sp-fullheight="1"] {
+html[data-fb-sidepanel="1"] [data-fb-sp-fullheight="1"] {
   height: 100vh !important;
   max-height: 100vh !important;
   min-height: 100vh !important;

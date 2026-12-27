@@ -416,29 +416,46 @@
     const { outerShell, innerLayout } = collectCandidates();
 
     if (!compactEnabled) {
-      // Desktop-bar mode (compact OFF): find the visible top [role="banner"] (~56px).
-      // Clamp any below-banner Messenger shell that either overflows 56px past the bottom
-      // (pushing the typing box off-screen) or stops 56px short of the bottom (clipping it).
+      // Desktop-bar mode (compact OFF): measure the visible top [role="banner"] (~56px),
+      // including the case where [role="banner"] is a 0px wrapper around a position:fixed child.
       let bannerH = 0;
       for (const banner of document.querySelectorAll('[role="banner"]')) {
-        const bRect = banner.getBoundingClientRect();
-        const h = Math.round(bRect.height);
-        if (bRect.width >= 180 && bRect.top <= 4 && isBannerGap(h)) {
-          bannerH = h;
-          break;
+        const probeNodes = [banner, ...banner.querySelectorAll("div, header, nav")];
+        for (const node of probeNodes) {
+          const bRect = node.getBoundingClientRect();
+          const h = Math.round(bRect.height);
+          if (bRect.width >= 180 && bRect.top <= 4 && isBannerGap(h)) {
+            bannerH = h;
+            break;
+          }
         }
+        if (bannerH) break;
       }
-      if (!bannerH) return;
 
-      document.documentElement.style.setProperty("--fb-sp-banner-h", `${bannerH}px`);
+      const effectiveBannerH = bannerH || 56;
+      document.documentElement.style.setProperty("--fb-sp-banner-h", `${effectiveBannerH}px`);
       const allCandidates = new Set([...outerShell, ...innerLayout]);
 
       for (const el of allCandidates) {
         if (el.getAttribute("role") === "banner") continue;
-        if (el.dataset.fbSpBelowBanner === "1") continue;
         const rect = el.getBoundingClientRect();
         if (rect.width < 180 || rect.height < vh - 140) continue;
-        if (Math.abs(rect.top - bannerH) > 6) continue;
+
+        // Case A: shell starts at y=0 (behind fixed banner) and stops ~56px short of the bottom,
+        // clipping the bottom composer bar and leaving a 56px empty dark gap.
+        if (
+          el.dataset.fbSpFullheight !== "1" &&
+          rect.top <= 4 &&
+          isBannerGap(vh - rect.bottom)
+        ) {
+          el.dataset.fbSpFullheight = "1";
+          continue;
+        }
+
+        // Case B: shell starts directly under the 56px banner and either overflows 56px past
+        // the bottom or clips 56px short of the bottom.
+        if (el.dataset.fbSpBelowBanner === "1") continue;
+        if (Math.abs(rect.top - effectiveBannerH) > 6) continue;
 
         const clipsShort = isBannerGap(vh - rect.bottom);
         const overflowsPastBottom =
