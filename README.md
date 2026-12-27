@@ -23,7 +23,7 @@ Hover the thin grabber handle at the top center of the pane to reveal quick acti
 
 1. Open `chrome://extensions` in Chrome, Helium, or Ardia.
 2. Turn on Developer mode.
-3. Click "Load unpacked" and select this repository folder.
+3. Click "Load unpacked" and select this repository folder. On macOS, if the folder is inside a hidden directory, press `Cmd + Shift + .` in the picker to show hidden folders (or press `Cmd + Shift + G` and paste the folder path).
 4. Pin the Facebook Messages icon to your toolbar and click it.
 5. If prompted, sign in on `https://www.facebook.com/messages/t/` in a normal tab. The side panel will switch to your chats automatically.
 
@@ -32,8 +32,8 @@ Hover the thin grabber handle at the top center of the pane to reveal quick acti
 Run the syntax check and headless Chromium test suite against an isolated temporary profile:
 
 ```bash
-node --check background.js sidepanel.js content-sidepanel.js
-node tests/verify-extension.mjs
+npm run check
+npm test
 ```
 
 Set `TEST_BROWSER_BIN` if you want to point the test script at a different Chromium binary.
