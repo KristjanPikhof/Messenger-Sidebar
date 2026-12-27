@@ -1007,6 +1007,62 @@ async function runBrowserChecks() {
       { label: 'badge clears to "" while "(2) Facebook" bell notifications remain' }
     );
 
+    // Regression: on /messages/t/, [role="banner"] omits the Messenger button and
+    // document.title can be "(4) Messenger | Facebook" while Notifications [role="dialog"]
+    // has unread rows. Count only real chat rows (even outside [role="navigation"], e.g. narrow layout).
+    await regularMsgClient.evaluate(`(() => {
+      document.title = "(4) Messenger | Facebook";
+      document.body.innerHTML = \`
+        <div role="banner">
+          <div role="button" aria-label="Menu"></div>
+          <div role="button" aria-label="Notifications, 4 unread"><span>4</span></div>
+        </div>
+        <div role="dialog" aria-label="Notifications">
+          <div role="grid">
+            <div role="row">
+              <a href="/story/123">Ellen posted a story</a>
+              <span aria-label="Unread"></span>
+            </div>
+            <div role="row">
+              <a href="/messages/t/999">Dialog false positive guard</a>
+              <span aria-label="Unread message"></span>
+            </div>
+          </div>
+        </div>
+        <div role="main">
+          <div role="grid" aria-label="Chats">
+            <div role="row">
+              <a href="/messages/t/555">Wife of Mine</a>
+              <span>Unread message:</span>
+            </div>
+            <div role="row">
+              <a href="/messages/t/556">Indrek Poolak</a>
+            </div>
+          </div>
+        </div>
+      \`;
+    })()`);
+    const narrowRowCount = await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "1" && s.storedCount === 1 ? s : null;
+      },
+      { label: 'narrow /messages/t/ counts only 1 chat row and ignores "(4) Messenger | Facebook" and Notifications dialog' }
+    );
+    assert.equal(narrowRowCount.storedCount, 1);
+
+    // Reading that chat clears badge to "" even though "(4) Messenger | Facebook" and Notifications dialog remain
+    await regularMsgClient.evaluate(`(() => {
+      document.querySelector('[role="main"] span').remove();
+    })()`);
+    await waitFor(
+      async () => {
+        const s = await getBadgeState();
+        return s.text === "" && s.storedCount === 0 ? s : null;
+      },
+      { label: 'badge clears to "" despite "(4) Messenger | Facebook" title and Notifications dialog' }
+    );
+
     // Fallback 1: section nav links inside [role="navigation"] while ignoring [role="banner"]
     await regularMsgClient.evaluate(`(() => {
       document.title = "Alice sent you a message";

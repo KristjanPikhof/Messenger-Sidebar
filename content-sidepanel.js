@@ -12,10 +12,12 @@
   const SECTION_TAB_PATH_RE = /^\/(?:messages\/)?(?:t|requests(?:\/t)?|marketplace(?:\/t)?)\/?$/;
   const THREAD_ROW_CONTAINER_SELECTOR =
     '[role="grid"], [role="row"], [data-testid="mwthreadlist-item"]';
-  const THREAD_ROW_SELECTOR =
-    '[role="navigation"] [data-testid="mwthreadlist-item"], [role="navigation"] [role="grid"] [role="row"]';
-  const CONVERSATION_LINK_SELECTOR = 'a[href*="/messages/"], a[href*="/t/"]';
+  const THREAD_ROW_SELECTOR = '[data-testid="mwthreadlist-item"], [role="grid"] [role="row"]';
+  const CONVERSATION_LINK_SELECTOR =
+    'a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href^="/t/"]';
+  const EXCLUDED_UNREAD_CONTAINER_SELECTOR = '[role="banner"], [role="dialog"]';
   const UNREAD_ARIA_SELECTOR = '[aria-label*="unread" i], [aria-label*="mark as read" i]';
+  const UNREAD_LEAF_TEXT_RE = /^unread(?:\s+messages?)?:?$/i;
   const MARK_AS_UNREAD_RE = /mark as unread/i;
   const MUTED_ARIA_SELECTOR = '[aria-label*="muted" i]';
 
@@ -30,9 +32,9 @@
 
   function parseTitleUnreadCount(title) {
     if (typeof title !== "string") return null;
-    // Only trust title counts explicitly labeled for Messenger, never generic "(3) Facebook"
-    // titles that combine regular Facebook bell notifications with Messenger.
-    if (!/messenger/i.test(title)) return null;
+    // Only trust standalone Messenger titles (e.g. "(3) Messenger"), never Facebook titles
+    // like "(3) Facebook" or "(3) Messenger | Facebook" which include bell notifications.
+    if (!/messenger/i.test(title) || /facebook/i.test(title)) return null;
     const match = title.match(TITLE_UNREAD_RE);
     if (!match) return null;
     const parsed = Number.parseInt(match[1], 10);
@@ -118,7 +120,7 @@
   function extractThreadRowUnreadCount() {
     const rawRows = new Set();
     for (const row of document.querySelectorAll(THREAD_ROW_SELECTOR)) {
-      if (row.closest('[role="banner"]')) continue;
+      if (row.closest(EXCLUDED_UNREAD_CONTAINER_SELECTOR)) continue;
       rawRows.add(row);
     }
 
@@ -161,6 +163,16 @@
           }
         }
       }
+      if (!isUnread) {
+        for (const node of row.querySelectorAll("span, div")) {
+          if (node.children.length > 0) continue;
+          const text = (node.textContent || "").trim();
+          if (text && UNREAD_LEAF_TEXT_RE.test(text)) {
+            isUnread = true;
+            break;
+          }
+        }
+      }
       if (isUnread) {
         unreadRows += 1;
       }
@@ -171,7 +183,10 @@
 
   function hasMessagesNavigation() {
     for (const nav of document.querySelectorAll('[role="navigation"]')) {
-      if (!nav.closest('[role="banner"]')) return true;
+      if (!nav.closest(EXCLUDED_UNREAD_CONTAINER_SELECTOR)) return true;
+    }
+    for (const link of document.querySelectorAll(CONVERSATION_LINK_SELECTOR)) {
+      if (!link.closest(EXCLUDED_UNREAD_CONTAINER_SELECTOR)) return true;
     }
     return false;
   }
@@ -189,7 +204,8 @@
     }
 
     // On /messages/*, prioritize Messenger-specific DOM signals over document.title
-    // because facebook.com's title prefix often includes general Facebook bell notifications.
+    // because facebook.com's title prefix includes general Facebook bell notifications
+    // (e.g. "(3) Messenger | Facebook") and [role="banner"] omits the Messenger button on /messages/*.
     const sectionCount = extractSectionNavUnreadCount();
     const rowCount = extractThreadRowUnreadCount();
     const navPresent = hasMessagesNavigation();
