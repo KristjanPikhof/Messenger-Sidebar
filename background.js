@@ -3,6 +3,9 @@ const FACEBOOK_ORIGIN = "https://www.facebook.com";
 const FACEBOOK_DOMAINS = ["facebook.com", "messenger.com"];
 const POPOUT_KEY = "popoutWindowId";
 const LAST_URL_KEY = "lastMessagesUrl";
+const UNREAD_COUNT_KEY = "unreadCount";
+const BADGE_BG_COLOR = "#e41e3f";
+const BADGE_TEXT_COLOR = "#ffffff";
 const OPEN_MODE_KEY = "openMode";
 const OPEN_MODE_SIDEPANEL = "sidepanel";
 const OPEN_MODE_POPOUT = "popout";
@@ -15,6 +18,7 @@ const SAFE_MESSAGES_PATH_RE = /^\/messages(?:\/[A-Za-z0-9._/-]*)?$/;
 
 let contextMenuQueue = Promise.resolve();
 let popoutQueue = Promise.resolve();
+let badgeQueue = Promise.resolve();
 let lastAppliedOpenMode = null;
 let openModeVersion = 0;
 
@@ -250,6 +254,96 @@ async function hasFacebookSession() {
   }
 }
 
+function runBadgeOp(fn) {
+  const next = badgeQueue.then(fn, fn);
+  badgeQueue = next.catch(() => {});
+  return next;
+}
+
+function parseUnreadCount(value) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    return null;
+  }
+  return value;
+}
+
+function formatBadgeText(count) {
+  if (!Number.isInteger(count) || count <= 0) return "";
+  return count > 99 ? "99+" : String(count);
+}
+
+async function clearStoredUnreadCount() {
+  try {
+    await chrome.storage.session.remove(UNREAD_COUNT_KEY);
+  } catch {
+    // Ignore storage errors on restricted environments.
+  }
+}
+
+async function applyUnreadBadge(count) {
+  const text = formatBadgeText(count);
+  const tasks = [
+    chrome.action.setBadgeBackgroundColor({ color: BADGE_BG_COLOR }),
+    chrome.action.setBadgeText({ text })
+  ];
+  if (typeof chrome.action.setBadgeTextColor === "function") {
+    tasks.push(chrome.action.setBadgeTextColor({ color: BADGE_TEXT_COLOR }));
+  }
+  await Promise.allSettled(tasks);
+  return text;
+}
+
+function setUnreadCount(rawCount) {
+  const count = parseUnreadCount(rawCount);
+  if (count === null) {
+    return Promise.resolve({ ok: false, error: "Invalid unread count" });
+  }
+  return runBadgeOp(async () => {
+    const loggedIn = await hasFacebookSession();
+    if (!loggedIn) {
+      await clearStoredUnreadCount();
+      await applyUnreadBadge(0);
+      return { ok: true, count: 0, text: "", loggedIn: false };
+    }
+    try {
+      await chrome.storage.session.set({ [UNREAD_COUNT_KEY]: count });
+    } catch {
+      // Ignore storage errors on restricted environments.
+    }
+    const text = await applyUnreadBadge(count);
+    return { ok: true, count, text, loggedIn: true };
+  });
+}
+
+function clearUnreadBadge() {
+  return runBadgeOp(async () => {
+    await clearStoredUnreadCount();
+    await applyUnreadBadge(0);
+    return { ok: true, count: 0, text: "" };
+  });
+}
+
+function restoreUnreadBadge() {
+  return runBadgeOp(async () => {
+    const loggedIn = await hasFacebookSession();
+    if (!loggedIn) {
+      await clearStoredUnreadCount();
+      await applyUnreadBadge(0);
+      return 0;
+    }
+    let stored = 0;
+    try {
+      const data = await chrome.storage.session.get(UNREAD_COUNT_KEY);
+      const parsed = parseUnreadCount(data?.[UNREAD_COUNT_KEY]);
+      if (parsed !== null) stored = parsed;
+    } catch {
+      stored = 0;
+    }
+    await applyUnreadBadge(stored);
+    return stored;
+  });
+}
+
 async function getLastMessagesUrl() {
   try {
     const data = await chrome.storage.session.get(LAST_URL_KEY);
@@ -450,7 +544,8 @@ async function initExtension({ recreateMenus = false } = {}) {
   const resolved = startVersion === openModeVersion ? openMode : await getOpenMode();
   await Promise.allSettled([
     ensureDnrRules(),
-    applyOpenMode(resolved, { recreateMenus })
+    applyOpenMode(resolved, { recreateMenus }),
+    restoreUnreadBadge()
   ]);
 }
 
@@ -499,11 +594,23 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
   if (!isFacebookDomain) return;
   if (cookie.name !== "c_user" && cookie.name !== "xs") return;
 
+  if (changeInfo.removed && changeInfo.cause !== "overwrite") {
+    void hasFacebookSession().then((loggedIn) => {
+      if (!loggedIn) {
+        return clearUnreadBadge();
+      }
+      return null;
+    });
+  }
+
   if (sessionBroadcastTimer) clearTimeout(sessionBroadcastTimer);
   sessionBroadcastTimer = setTimeout(async () => {
     const loggedIn = await hasFacebookSession();
     if (!loggedIn) {
-      chrome.storage.session.remove(LAST_URL_KEY).catch(() => {});
+      await Promise.allSettled([
+        chrome.storage.session.remove(LAST_URL_KEY),
+        clearUnreadBadge()
+      ]);
     }
     chrome.runtime.sendMessage({ type: "sessionChanged", loggedIn }).catch(() => {
       // No open side panel listener.
@@ -582,6 +689,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "frameMessagesReady":
       saveLastMessagesPath(message.pathname);
       return false;
+
+    case "unreadCount":
+      setUnreadCount(message.count)
+        .then((result) => sendResponse(result))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
 
     default:
       return false;
