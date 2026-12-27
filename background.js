@@ -2,9 +2,11 @@ const MESSAGES_URL = "https://www.facebook.com/messages/t/";
 const FACEBOOK_ORIGIN = "https://www.facebook.com";
 const FACEBOOK_DOMAINS = ["facebook.com", "messenger.com"];
 const POPOUT_KEY = "popoutWindowId";
+const LAST_URL_KEY = "lastMessagesUrl";
 const POPOUT_WIDTH = 420;
 const POPOUT_MAX_HEIGHT = 860;
 const POPOUT_MIN_HEIGHT = 600;
+const SAFE_MESSAGES_PATH_RE = /^\/messages(?:\/[A-Za-z0-9._/-]*)?$/;
 
 const STRIP_FRAME_HEADERS = [
   { header: "x-frame-options", operation: "remove" },
@@ -102,7 +104,29 @@ async function hasFacebookSession() {
   }
 }
 
-async function openOrFocusMessagesTab(targetUrl = MESSAGES_URL) {
+async function getLastMessagesUrl() {
+  try {
+    const data = await chrome.storage.session.get(LAST_URL_KEY);
+    if (typeof data[LAST_URL_KEY] === "string" && data[LAST_URL_KEY].startsWith(FACEBOOK_ORIGIN)) {
+      return data[LAST_URL_KEY];
+    }
+  } catch {
+    // Fall back to default URL.
+  }
+  return MESSAGES_URL;
+}
+
+async function saveLastMessagesPath(pathname) {
+  if (typeof pathname !== "string" || !SAFE_MESSAGES_PATH_RE.test(pathname)) return;
+  try {
+    await chrome.storage.session.set({ [LAST_URL_KEY]: `${FACEBOOK_ORIGIN}${pathname}` });
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+async function openOrFocusMessagesTab(targetUrl) {
+  const url = targetUrl || (await getLastMessagesUrl());
   try {
     const existing = await chrome.tabs.query({
       url: ["https://www.facebook.com/messages/*", "https://www.facebook.com/login*"]
@@ -117,7 +141,7 @@ async function openOrFocusMessagesTab(targetUrl = MESSAGES_URL) {
   } catch {
     // Fall through to creating a new tab.
   }
-  await chrome.tabs.create({ url: targetUrl });
+  await chrome.tabs.create({ url });
 }
 
 async function getStoredPopoutId() {
@@ -172,8 +196,9 @@ async function openPopoutWindow() {
     // Use browser default window placement.
   }
 
+  const url = await getLastMessagesUrl();
   const createOptions = {
-    url: MESSAGES_URL,
+    url,
     type: "popup",
     width: POPOUT_WIDTH,
     height,
@@ -232,6 +257,9 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
   if (sessionBroadcastTimer) clearTimeout(sessionBroadcastTimer);
   sessionBroadcastTimer = setTimeout(async () => {
     const loggedIn = await hasFacebookSession();
+    if (!loggedIn) {
+      chrome.storage.session.remove(LAST_URL_KEY).catch(() => {});
+    }
     chrome.runtime.sendMessage({ type: "sessionChanged", loggedIn }).catch(() => {
       // No open side panel listener.
     });
@@ -245,8 +273,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "ensureReady":
       (async () => {
         await ensureDnrRules();
-        const loggedIn = await hasFacebookSession();
-        sendResponse({ ok: true, loggedIn });
+        const [loggedIn, lastMessagesUrl] = await Promise.all([
+          hasFacebookSession(),
+          getLastMessagesUrl()
+        ]);
+        sendResponse({ ok: true, loggedIn, lastMessagesUrl });
       })();
       return true;
 
@@ -255,8 +286,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case "openLoginTab":
-    case "openMessagesTab":
       openOrFocusMessagesTab(MESSAGES_URL).then(() => sendResponse({ ok: true }));
+      return true;
+
+    case "openMessagesTab":
+      openOrFocusMessagesTab().then(() => sendResponse({ ok: true }));
       return true;
 
     case "openPopout":
@@ -269,6 +303,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ isPopout: Boolean(storedId !== null && senderWinId === storedId) });
       });
       return true;
+
+    case "frameMessagesReady":
+      saveLastMessagesPath(message.pathname);
+      return false;
 
     default:
       return false;

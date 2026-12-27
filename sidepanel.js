@@ -1,11 +1,13 @@
 const MESSAGES_URL = "https://www.facebook.com/messages/t/";
+const FACEBOOK_ORIGIN = "https://www.facebook.com";
 const COMPACT_STORAGE_KEY = "compactMode";
+const LAST_URL_KEY = "lastMessagesUrl";
 
-const statusDot = document.getElementById("status-dot");
+const loadingBar = document.getElementById("loading-bar");
+const quickControls = document.getElementById("quick-controls");
 const authBanner = document.getElementById("auth-banner");
 const loggedOutView = document.getElementById("logged-out-view");
 const frameView = document.getElementById("frame-view");
-const loadingOverlay = document.getElementById("loading-overlay");
 const messagesFrame = document.getElementById("messages-frame");
 
 const btnCompact = document.getElementById("btn-compact");
@@ -24,16 +26,24 @@ function setLoading(isLoading) {
     clearTimeout(loadingFallbackTimer);
     loadingFallbackTimer = null;
   }
-  loadingOverlay.hidden = !isLoading;
+  loadingBar.hidden = !isLoading;
   if (isLoading) {
     loadingFallbackTimer = setTimeout(() => {
-      loadingOverlay.hidden = true;
+      loadingBar.hidden = true;
     }, 6000);
   }
 }
 
-function loadMessagesFrame(forceReload = false) {
-  if (!forceReload && frameLoadedOnce && messagesFrame.src) {
+function resolveTargetUrl(savedUrl) {
+  if (typeof savedUrl === "string" && savedUrl.startsWith(`${FACEBOOK_ORIGIN}/messages`)) {
+    return savedUrl;
+  }
+  return MESSAGES_URL;
+}
+
+function loadMessagesFrame({ forceReload = false, targetUrl = MESSAGES_URL } = {}) {
+  const url = resolveTargetUrl(targetUrl);
+  if (!forceReload && frameLoadedOnce && messagesFrame.getAttribute("src")) {
     return;
   }
   authBanner.hidden = true;
@@ -43,27 +53,64 @@ function loadMessagesFrame(forceReload = false) {
   if (forceReload) {
     messagesFrame.src = "about:blank";
     requestAnimationFrame(() => {
-      messagesFrame.src = MESSAGES_URL;
+      messagesFrame.src = url;
     });
   } else {
-    messagesFrame.src = MESSAGES_URL;
+    messagesFrame.src = url;
   }
 }
 
-function renderSessionState(loggedIn, { forceReload = false } = {}) {
-  statusDot.classList.toggle("online", Boolean(loggedIn));
-
+function renderSessionState(loggedIn, { forceReload = false, targetUrl = MESSAGES_URL } = {}) {
   if (loggedIn) {
     loggedOutView.hidden = true;
     frameView.hidden = false;
-    loadMessagesFrame(forceReload);
+    quickControls.hidden = false;
+    loadMessagesFrame({ forceReload, targetUrl });
   } else {
     authBanner.hidden = true;
     frameView.hidden = true;
+    quickControls.hidden = true;
     loggedOutView.hidden = false;
     setLoading(false);
     frameLoadedOnce = false;
     messagesFrame.removeAttribute("src");
+  }
+}
+
+async function checkLocalReadiness() {
+  const [cUser, xs, sessionData, existingRules] = await Promise.all([
+    chrome.cookies.get({ url: FACEBOOK_ORIGIN, name: "c_user" }).catch(() => null),
+    chrome.cookies.get({ url: FACEBOOK_ORIGIN, name: "xs" }).catch(() => null),
+    chrome.storage.session.get(LAST_URL_KEY).catch(() => ({})),
+    chrome.declarativeNetRequest.getSessionRules().catch(() => [])
+  ]);
+
+  const loggedIn = Boolean(cUser?.value && xs?.value);
+  const rulesReady = Array.isArray(existingRules) && existingRules.length >= 3;
+  const lastMessagesUrl = resolveTargetUrl(sessionData?.[LAST_URL_KEY]);
+  return { loggedIn, rulesReady, lastMessagesUrl };
+}
+
+async function syncState({ forceReload = false } = {}) {
+  try {
+    const local = await checkLocalReadiness();
+    if (local.rulesReady) {
+      // Fast path: DNR session rules are already live, so load immediately
+      // without waiting for the service worker to wake up.
+      renderSessionState(local.loggedIn, {
+        forceReload,
+        targetUrl: local.lastMessagesUrl
+      });
+      return;
+    }
+
+    const response = await chrome.runtime.sendMessage({ type: "ensureReady" });
+    renderSessionState(Boolean(response?.loggedIn), {
+      forceReload,
+      targetUrl: response?.lastMessagesUrl || local.lastMessagesUrl
+    });
+  } catch {
+    renderSessionState(false);
   }
 }
 
@@ -85,15 +132,6 @@ async function toggleCompactPreference() {
     await chrome.storage.local.set({ [COMPACT_STORAGE_KEY]: next });
   } catch {
     // Ignore storage write failures.
-  }
-}
-
-async function syncState({ forceReload = false } = {}) {
-  try {
-    const response = await chrome.runtime.sendMessage({ type: "ensureReady" });
-    renderSessionState(Boolean(response?.loggedIn), { forceReload });
-  } catch {
-    renderSessionState(false);
   }
 }
 
@@ -132,7 +170,17 @@ chrome.runtime.onMessage.addListener((message) => {
 
   if (message.type === "sessionChanged") {
     const wasLoggedOut = !loggedOutView.hidden;
-    renderSessionState(Boolean(message.loggedIn), { forceReload: wasLoggedOut });
+    chrome.storage.session
+      .get(LAST_URL_KEY)
+      .then((data) => {
+        renderSessionState(Boolean(message.loggedIn), {
+          forceReload: wasLoggedOut,
+          targetUrl: resolveTargetUrl(data?.[LAST_URL_KEY])
+        });
+      })
+      .catch(() => {
+        renderSessionState(Boolean(message.loggedIn), { forceReload: wasLoggedOut });
+      });
     return;
   }
 

@@ -198,24 +198,30 @@ async function runBrowserChecks() {
     await page.send("Page.enable");
     await page.send("Page.navigate", { url: `chrome-extension://${extId}/sidepanel.html` });
 
-    // 1. Logged-out initial state
+    // 1. Logged-out initial state (no duplicate header bar)
     const initialState = await waitFor(
       () =>
         page.evaluate(`(() => {
           const lo = document.getElementById("logged-out-view");
           const fv = document.getElementById("frame-view");
-          const dot = document.getElementById("status-dot");
-          if (!lo || !fv || (lo.hidden && fv.hidden)) return null;
+          const qc = document.getElementById("quick-controls");
+          if (!lo || !fv || !qc || (lo.hidden && fv.hidden)) return null;
           return {
             loggedOutVisible: !lo.hidden,
             frameVisible: !fv.hidden,
-            online: dot.classList.contains("online")
+            controlsVisible: !qc.hidden,
+            hasDuplicateToolbar: Boolean(document.querySelector(".toolbar"))
           };
         })()`),
       { label: "initial logged-out state" }
     );
-    assert.deepEqual(initialState, { loggedOutVisible: true, frameVisible: false, online: false });
-    console.log("PASS: Logged-out state renders cleanly without loading iframe");
+    assert.deepEqual(initialState, {
+      loggedOutVisible: true,
+      frameVisible: false,
+      controlsVisible: false,
+      hasDuplicateToolbar: false
+    });
+    console.log("PASS: Logged-out state renders cleanly with no duplicate header bar");
 
     // 2. Simulate signing in via cookies -> auto-switches to iframe, sends cookies unblocked,
     // and cleanly returns to sign-in view once Facebook expires the synthetic cookies.
@@ -318,6 +324,63 @@ async function runBrowserChecks() {
     );
     assert.equal(compactOn, true);
     console.log("PASS: Compact mobile view toggles live inside iframe");
+
+    // 5b. Verify 56px bottom-gap shell fix stretches outer nav to 100vh without touching inner chat scroll area
+    await waitFor(() => fbFrame.evaluate(`Boolean(document.body)`), {
+      label: "iframe document.body ready"
+    });
+    const layoutFix = await fbFrame.evaluate(`(() => {
+      const shell = document.createElement("div");
+      shell.setAttribute("role", "navigation");
+      shell.style.cssText = "position:fixed;left:0;top:56px;width:360px;height:calc(100vh - 56px);";
+      const innerChat = document.createElement("div");
+      innerChat.style.cssText = "position:fixed;left:0;top:56px;width:360px;height:calc(100vh - 56px);";
+      const holder = document.createElement("div");
+      holder.appendChild(innerChat);
+      shell.appendChild(holder);
+      document.body.appendChild(shell);
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          const r = shell.getBoundingClientRect();
+          const result = {
+            vh: window.innerHeight,
+            shellTop: Math.round(r.top),
+            shellBottom: Math.round(r.bottom),
+            shellMarkedFull: shell.dataset.fbSpFullheight === "1",
+            shellMarkedTop0: shell.dataset.fbSpTop0 === "1",
+            innerMarkedFull: innerChat.dataset.fbSpFullheight === "1",
+            innerMarkedTop0: innerChat.dataset.fbSpTop0 === "1"
+          };
+          shell.remove();
+          resolve(result);
+        }, 160);
+      });
+    })()`, true);
+    assert.equal(layoutFix.shellTop, 0, `Expected shellTop 0, got ${JSON.stringify(layoutFix)}`);
+    assert.ok(
+      Math.abs(layoutFix.shellBottom - layoutFix.vh) <= 2,
+      `Expected shellBottom to fill viewport (${layoutFix.vh}), got ${JSON.stringify(layoutFix)}`
+    );
+    assert.equal(layoutFix.shellMarkedFull, true);
+    assert.equal(layoutFix.shellMarkedTop0, true);
+    assert.equal(layoutFix.innerMarkedFull, false);
+    assert.equal(layoutFix.innerMarkedTop0, false);
+    console.log("PASS: 56px top offset and bottom gap collapse cleanly to full viewport height");
+
+    // 5c. Verify last active thread URL is saved and returned on reopen
+    await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "frameMessagesReady", pathname: "/messages/t/123456789" })`,
+      true
+    );
+    const savedReady = await waitFor(
+      async () => {
+        const res = await page.evaluate(`chrome.runtime.sendMessage({ type: "ensureReady" })`, true);
+        return res?.lastMessagesUrl === "https://www.facebook.com/messages/t/123456789" ? res : null;
+      },
+      { label: "saved lastMessagesUrl" }
+    );
+    assert.equal(savedReady.lastMessagesUrl, "https://www.facebook.com/messages/t/123456789");
+    console.log("PASS: Last open conversation URL persists for fast side panel reopen");
 
     // 6. Verify a regular Facebook tab is NOT modified by content-sidepanel.js
     await sw.evaluate(`chrome.tabs.create({ url: "https://www.facebook.com/login.php" })`, true);

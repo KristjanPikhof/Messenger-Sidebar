@@ -9,11 +9,27 @@ html[data-fb-sidepanel="1"] body {
   max-width: 100vw !important;
 }
 
-/* Compact mobile-pane mode: reclaim vertical space from Facebook's global top navbar. */
-html[data-fb-sidepanel="1"][data-fb-compact="1"] {
+/* Compact mobile-pane mode: hide Facebook's global top bar and reclaim the 56px height everywhere. */
+html[data-fb-sidepanel="1"][data-fb-compact="1"],
+html[data-fb-sidepanel="1"][data-fb-compact="1"] * {
   --header-height: 0px !important;
 }
 
 html[data-fb-sidepanel="1"][data-fb-compact="1"] [role="banner"] {
   display: none !important;
+}
+
+html[data-fb-sidepanel="1"][data-fb-compact="1"] [data-fb-sp-top0="1"] {
+  top: 0px !important;
+}
+
+html[data-fb-sidepanel="1"][data-fb-compact="1"] [data-fb-sp-no-top-gap="1"] {
+  padding-top: 0px !important;
+  margin-top: 0px !important;
+}
+
+html[data-fb-sidepanel="1"][data-fb-compact="1"] [data-fb-sp-fullheight="1"] {
+  height: 100vh !important;
+  max-height: 100vh !important;
+  min-height: 100vh !important;
 }
