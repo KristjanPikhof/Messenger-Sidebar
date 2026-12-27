@@ -94,6 +94,14 @@ function verifyStaticFiles() {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.side_panel?.default_path, "sidepanel.html");
+  assert.ok(
+    Array.isArray(manifest.permissions) && manifest.permissions.includes("contextMenus"),
+    "manifest.json must declare contextMenus permission"
+  );
+  assert.deepEqual(manifest.commands?._execute_action?.suggested_key, {
+    default: "Alt+Shift+M",
+    mac: "Alt+Shift+M"
+  });
 
   const requiredFiles = [
     manifest.background.service_worker,
@@ -149,6 +157,32 @@ async function runBrowserChecks() {
     console.log(`PASS: Extension service worker loaded (${extId})`);
 
     const sw = new CDPClient(swTarget.webSocketDebuggerUrl);
+    const swErrors = [];
+    sw.onEvent((msg) => {
+      if (msg.method === "Runtime.exceptionThrown") {
+        swErrors.push(
+          msg.params.exceptionDetails?.exception?.description ||
+            msg.params.exceptionDetails?.text ||
+            "Unknown service worker exception"
+        );
+      }
+    });
+    await sw.send("Runtime.enable");
+
+    const manifestCmds = await sw.evaluate(
+      `chrome.runtime.getManifest().commands?._execute_action?.suggested_key || null`
+    );
+    assert.deepEqual(manifestCmds, {
+      default: "Alt+Shift+M",
+      mac: "Alt+Shift+M"
+    });
+    const registeredCommands = await sw.evaluate("chrome.commands.getAll()", true);
+    const executeActionCmd = registeredCommands.find((c) => c.name === "_execute_action");
+    assert.ok(executeActionCmd, "Expected _execute_action command to be registered in Chromium");
+    console.log(
+      `PASS: _execute_action command registered (default/mac: Alt+Shift+M, shortcut: "${executeActionCmd.shortcut}")`
+    );
+
     const rules = await waitFor(
       async () => {
         const current = await sw.evaluate("chrome.declarativeNetRequest.getSessionRules()", true);
@@ -431,6 +465,200 @@ async function runBrowserChecks() {
     popoutClient.close();
     console.log(
       `PASS: Compact popout window (${popoutWin.width}x${popoutWin.height}) opens with compact CSS`
+    );
+
+    // 8. Verify action context menus exist, openMode persists in chrome.storage.local,
+    // and chrome.sidePanel.getPanelBehavior() toggles between true and false.
+    const menuItemsExist = await waitFor(
+      () =>
+        sw.evaluate(
+          `Promise.all([
+            new Promise((resolve) => chrome.contextMenus.update("open-mode-sidepanel", {}, () => resolve(!chrome.runtime.lastError))),
+            new Promise((resolve) => chrome.contextMenus.update("open-mode-popout", {}, () => resolve(!chrome.runtime.lastError)))
+          ]).then(([a, b]) => a && b)`,
+          true
+        ),
+      { label: "action context menu radio items" }
+    );
+    assert.equal(menuItemsExist, true);
+
+    const initialBehavior = await waitFor(
+      async () => {
+        const b = await sw.evaluate("chrome.sidePanel.getPanelBehavior()", true);
+        return b?.openPanelOnActionClick === true ? b : null;
+      },
+      { label: "default sidePanel openPanelOnActionClick === true" }
+    );
+    assert.equal(initialBehavior.openPanelOnActionClick, true);
+    const initialMode = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "getOpenMode" })`,
+      true
+    );
+    assert.equal(initialMode.openMode, "sidepanel");
+
+    // Switch to Persistent Popout mode
+    const switchedPopout = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "setOpenMode", openMode: "popout" })`,
+      true
+    );
+    assert.equal(switchedPopout.ok, true);
+    assert.equal(switchedPopout.openMode, "popout");
+
+    const storedPopout = await sw.evaluate(`chrome.storage.local.get("openMode")`, true);
+    assert.equal(storedPopout.openMode, "popout");
+    const popoutBehavior = await sw.evaluate("chrome.sidePanel.getPanelBehavior()", true);
+    assert.equal(popoutBehavior.openPanelOnActionClick, false);
+
+    // Switch back to Side Panel mode
+    const switchedSidePanel = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "setOpenMode", openMode: "sidepanel" })`,
+      true
+    );
+    assert.equal(switchedSidePanel.ok, true);
+    assert.equal(switchedSidePanel.openMode, "sidepanel");
+
+    const storedSidePanel = await sw.evaluate(`chrome.storage.local.get("openMode")`, true);
+    assert.equal(storedSidePanel.openMode, "sidepanel");
+    const sidePanelBehavior = await sw.evaluate("chrome.sidePanel.getPanelBehavior()", true);
+    assert.equal(sidePanelBehavior.openPanelOnActionClick, true);
+
+    // Verify external storage change also syncs panel behavior cleanly
+    await sw.evaluate(`chrome.storage.local.set({ openMode: "popout" })`, true);
+    const syncedPopoutBehavior = await waitFor(
+      async () => {
+        const b = await sw.evaluate("chrome.sidePanel.getPanelBehavior()", true);
+        return b?.openPanelOnActionClick === false ? b : null;
+      },
+      { label: "storage.onChanged syncing openPanelOnActionClick to false" }
+    );
+    assert.equal(syncedPopoutBehavior.openPanelOnActionClick, false);
+    console.log(
+      "PASS: Context menu radio items registered; openMode persists and toggles sidePanel.setPanelBehavior"
+    );
+
+    // 9. Verify Persistent Popout mode toggles create -> minimize -> restore/focus with zero reload
+    await sw.evaluate(`chrome.windows.remove(${popoutWinId})`, true);
+    await waitFor(
+      async () => {
+        const stored = await sw.evaluate(`chrome.storage.session.get("popoutWindowId")`, true);
+        return stored.popoutWindowId === undefined;
+      },
+      { label: "popoutWindowId cleared after closing previous popout" }
+    );
+
+    // Action invocation #1: creates 420px docked popout window
+    const invoke1 = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "invokeAction" })`,
+      true
+    );
+    assert.equal(invoke1.ok, true);
+    assert.equal(invoke1.action, "created");
+    const toggledWinId = invoke1.windowId;
+    assert.equal(typeof toggledWinId, "number");
+
+    const winAfterCreate = await waitFor(
+      async () => {
+        const w = await sw.evaluate(
+          `chrome.windows.get(${toggledWinId}, { populate: true })`,
+          true
+        );
+        return w?.focused === true && w?.state === "normal" && w?.tabs?.length === 1 ? w : null;
+      },
+      { label: "popout window created, normal, and focused" }
+    );
+    assert.equal(winAfterCreate.type, "popup");
+    assert.ok(
+      winAfterCreate.width <= 460,
+      `Expected ~420px popout width, got ${winAfterCreate.width}`
+    );
+    const toggledTabId = winAfterCreate.tabs[0].id;
+    assert.equal(typeof toggledTabId, "number");
+
+    // Wait for the popout document to finish initial navigation and place an in-memory marker
+    const toggledTarget = await waitFor(
+      async () => {
+        const currentTargets = await listTargets();
+        const pages = currentTargets?.filter(
+          (t) => t.type === "page" && t.url.includes("facebook.com") && t.id !== regularTabTarget.id
+        );
+        return pages?.[0] || null;
+      },
+      { timeoutMs: 10000, label: "toggled popout window page target" }
+    );
+    const toggledClient = new CDPClient(toggledTarget.webSocketDebuggerUrl);
+    await waitFor(
+      () =>
+        toggledClient.evaluate(
+          `document.readyState === "complete" && document.documentElement.dataset.fbSidepanel === "1"`
+        ),
+      { timeoutMs: 10000, label: "toggled popout page load and compact activation" }
+    );
+    await toggledClient.evaluate(`window.__fbMsgPersistMarker = "alive-no-reload"`);
+
+    // Action invocation #2: while focused -> minimizes without closing/reloading
+    const invoke2 = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "invokeAction" })`,
+      true
+    );
+    assert.equal(invoke2.ok, true);
+    assert.equal(invoke2.action, "minimized");
+    assert.equal(invoke2.windowId, toggledWinId);
+
+    const winAfterMinimize = await waitFor(
+      async () => {
+        const w = await sw.evaluate(
+          `chrome.windows.get(${toggledWinId}, { populate: true })`,
+          true
+        );
+        return w?.state === "minimized" && w?.focused === false ? w : null;
+      },
+      { label: "popout window minimized state" }
+    );
+    assert.equal(winAfterMinimize.id, toggledWinId);
+    assert.equal(winAfterMinimize.state, "minimized");
+    assert.equal(winAfterMinimize.focused, false);
+    assert.equal(winAfterMinimize.tabs[0].id, toggledTabId);
+
+    // Action invocation #3: while minimized -> restores to normal & focused with zero reload
+    const invoke3 = await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "invokeAction" })`,
+      true
+    );
+    assert.equal(invoke3.ok, true);
+    assert.equal(invoke3.action, "restored");
+    assert.equal(invoke3.windowId, toggledWinId);
+
+    const winAfterRestore = await waitFor(
+      async () => {
+        const w = await sw.evaluate(
+          `chrome.windows.get(${toggledWinId}, { populate: true })`,
+          true
+        );
+        return w?.state === "normal" && w?.focused === true ? w : null;
+      },
+      { label: "popout window restored normal & focused state" }
+    );
+    assert.equal(winAfterRestore.id, toggledWinId);
+    assert.equal(winAfterRestore.state, "normal");
+    assert.equal(winAfterRestore.focused, true);
+    assert.equal(winAfterRestore.tabs[0].id, toggledTabId);
+
+    const persistMarker = await toggledClient.evaluate(`window.__fbMsgPersistMarker || null`);
+    assert.equal(
+      persistMarker,
+      "alive-no-reload",
+      "Expected popout page in-memory state to survive minimize/restore without reloading"
+    );
+
+    toggledClient.close();
+    await sw.evaluate(`chrome.windows.remove(${toggledWinId})`, true);
+    await page.evaluate(
+      `chrome.runtime.sendMessage({ type: "setOpenMode", openMode: "sidepanel" })`,
+      true
+    );
+    assert.deepEqual(swErrors, [], `Unexpected service worker exceptions: ${swErrors.join("; ")}`);
+    console.log(
+      "PASS: Persistent Popout toggles create -> minimize -> restore/focus with unchanged window/tab ID and zero reload"
     );
 
     fbFrame.close();
