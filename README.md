@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="manifest.json"><img alt="Manifest V3" src="https://img.shields.io/badge/Manifest-V3-2563eb"></a>
-  <a href="#browser-support"><img alt="Chrome, Helium, Ardia" src="https://img.shields.io/badge/Browsers-Chrome%20%C2%B7%20Helium%20%C2%B7%20Ardia-4f46e5"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-257044"></a>
+  <a href="manifest.json"><img alt="Manifest V3" src="assets/badge-manifest.svg"></a>
+  <a href="#browser-support"><img alt="Chrome, Helium, Ardia" src="assets/badge-browsers.svg"></a>
+  <a href="LICENSE"><img alt="MIT license" src="assets/badge-license.svg"></a>
 </p>
 
 <p align="center">
